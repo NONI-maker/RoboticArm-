@@ -11,8 +11,7 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 
 ## Head
 
-- [ ] Choose head A or head B after printing Plate G.
-- [ ] Measure head B's screen offset.
+- [x] Head chosen: the 2.0in screen head.
 - [ ] Write the head firmware (XIAO ESP32S3): screen, ear servo, roll servo, Wi-Fi link. Open decisions are listed in [head.md](head.md).
 - [ ] Decide the XIAO pin map and add it to [wiring.md](wiring.md).
 

@@ -3,7 +3,7 @@
 | Folder | What |
 |---|---|
 | `stl/` | Every printed part, numbered roughly in build order and already turned for the bed |
-| `stl/head_option_B/` | Alternative head |
+| `stl/head_option_A_2.8in/` | The unused 2.8in head, kept for reference |
 | `stl/extras/` | Adapter clamp kit, only for a base without adapter screw posts |
 | `plates/` | Ready Bambu P2S plates (.3mf) |
 | `parts.csv` | One line per STL: part, colour, size, mass, how it sits on the bed |

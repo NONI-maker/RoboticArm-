@@ -11,10 +11,10 @@ file,part,colour,size_mm (x × y × z as it sits on the bed),approx_mass_g (mode
 10_forearm_rear.stl,Forearm rear half,white,48.0 × 141.0 × 14.0,13.8,"Outer skin on the bed. The skin is flat now (no pivot bosses), with two Ø21.2 holes for the passive horns. Inside: recesses for the servos' rear blocks and pins."
 11_lm2596_cover.stl,LM2596 buck cover (vented),grey,37.2 × 55.8 × 17.8,3.2,"Vented top on the bed, open side and screw ears up. Prints without supports; the vent slots bridge."
 12_wrist_bracket_v2.stl,Wrist bracket v2 (carries the J5 roll MG90S),white,67.1 × 53.2 × 37.0,15.3,"On its side: the U (both cheek edges and the web edge) flat on the bed, so every layer is a full U and the cheek-to-web corners are never split between layers. Build-plate supports only under the 2 strap posts. 4 walls, 25% infill recommended."
-13_head_front_v3.stl,Head A front v3 (screen bezel),white,85.3 × 57.4 × 22.0,8.7,"Face down on the bed, posts up. No supports."
-14_head_back_v3.stl,"Head A back v3 (XIAO pocket, ear servo)",white,85.3 × 57.4 × 30.2,25.2,"Back face down. Supports under the back wall and in the horn recess, as before."
-15_xiao_bar.stl,XIAO hold-down bar,white,26.6 × 14.3 × 2.2,0.4,Flat on the bed. No supports.
-16_ear_servo_strap.stl,Ear servo strap,white,25.2 × 8.0 × 2.0,0.3,Flat on the bed. No supports.
+13_head_front_2in.stl,"Head front, 2.0in screen (window 44 × 34)",white,69.0 × 54.0 × 22.0,9.6,"Face down on the bed, posts up. No supports."
+14_head_back_2in.stl,"Head back (XIAO pocket, ear servo, idler post)",white,69.0 × 54.0 × 30.3,19.8,"Back face down. Supports under the back wall and in the horn recess, as before."
+15_xiao_bar.stl,XIAO hold-down bar,white,26.6 × 14.3 × 2.2,0.3,Flat on the bed. No supports.
+16_ear_servo_strap.stl,Ear servo strap,white,25.2 × 8.0 × 2.0,0.2,Flat on the bed. No supports.
 17_roll_servo_strap.stl,Roll servo strap,white,8.0 × 28.0 × 2.0,0.3,Flat on the bed. No supports.
 18_jaw_driven.stl,"Jaw, driven (on the MG90S horn)",lgrey,26.0 × 82.8 × 6.0,2.8,"Back face on the bed, pad notch and tooth side facing up. Flat plate, no supports. The horn screw heads sit in counterbores on the bed face."
 19_jaw_idler.stl,"Jaw, idler (on a 625ZZ)",lgrey,25.8 × 81.4 × 6.0,2.4,"Back face on the bed, pad notch and bearing seat facing up. Flat plate, no supports."
@@ -25,12 +25,12 @@ file,part,colour,size_mm (x × y × z as it sits on the bed),approx_mass_g (mode
 23_bearing_shim_0.6mm.stl,Bearing shim 0.6 mm (start here),white,44.0 × 44.0 × 0.6,0.1,"Flat. Print all four at 0.2 mm layers. Start with 0.6 (0.4 mm gap). If the platter turns freely, try the 0.4 shim for a tighter 0.2 mm gap; if it drags, go thicker."
 23_bearing_shim_0.8mm.stl,Bearing shim 0.8 mm (if it drags),white,44.0 × 44.0 × 0.8,0.1,"Flat, 0.2 mm layers. Use if the platter drags on the lid."
 23_bearing_shim_1.0mm.stl,Bearing shim 1.0 mm (if it drags),white,44.0 × 44.0 × 1.0,0.1,"Flat, 0.2 mm layers. Use if the platter still drags with 0.8."
-head_option_B/B_head_front.stl,Head B front (alternative head),white,69.0 × 54.0 × 22.0,8.6,Face down on the bed. Printed on Plate G.
-head_option_B/B_head_back.stl,Head B back (alternative head),white,69.0 × 54.0 × 30.3,17.8,Back face down. Printed on Plate G.
-head_option_B/B_screen_clamp_L.stl,Head B screen clamp L,white,5.0 × 48.1 × 2.0,0.2,Flat on the bed.
-head_option_B/B_screen_clamp_R.stl,Head B screen clamp R,white,5.0 × 48.1 × 2.0,0.2,Flat on the bed.
-head_option_B/B_xiao_bar.stl,Head B XIAO bar,white,26.6 × 14.3 × 2.2,0.3,Flat on the bed.
-head_option_B/ear_servo_strap_B.stl,Head B ear servo strap,white,25.2 × 8.0 × 2.0,0.2,Flat on the bed.
+24_screen_clamp_L.stl,Screen clamp bar L,white,5.0 × 48.1 × 2.0,0.3,Flat on the bed. No supports.
+24_screen_clamp_R.stl,Screen clamp bar R,white,5.0 × 48.1 × 2.0,0.3,Flat on the bed. No supports.
+head_option_A_2.8in/A_head_front_v3.stl,"Head A front v3 (2.8in screen, not used)",white,85.3 × 57.4 × 22.0,7.8,"Face down on the bed, posts up. No supports."
+head_option_A_2.8in/A_head_back_v3.stl,Head A back v3 (not used),white,85.3 × 57.4 × 30.2,22.6,Back face down. Supports under the back wall and in the horn recess.
+head_option_A_2.8in/A_xiao_bar.stl,Head A XIAO bar (not used),white,26.6 × 14.3 × 2.2,0.3,Flat on the bed.
+head_option_A_2.8in/A_ear_servo_strap.stl,Head A ear servo strap (not used),white,25.2 × 8.0 × 2.0,0.2,Flat on the bed.
 extras/adapter_clamp_block_L.stl,Adapter clamp block L (optional),white,14.0 × 7.9 × 8.8,0.4,Only for a base without adapter screw posts (v8). Flat side down.
 extras/adapter_clamp_block_R.stl,Adapter clamp block R (optional),white,14.0 × 7.9 × 8.8,0.4,Same as block L.
 extras/adapter_clamp_tab_L.stl,Adapter clamp tab L (optional),white,9.2 × 12.9 × 4.0,0.2,Same as block L.

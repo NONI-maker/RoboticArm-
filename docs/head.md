@@ -4,26 +4,34 @@ The head is its own module: it runs on 5 V alone and joins the arm with 2 screws
 
 ## Parts
 
-- Waveshare 2.8" resistive touch LCD (HX8347D driver, XPT2046 touch, SPI, 320 × 240). Board 79.9 × 50.8 mm, holes 74.9 × 45.8, active area 57.6 × 43.2. 5 V in, 3.3 V logic.
+- **Screen:** 2.0" IPS TFT, 240 × 320, SPI (GMT020-02 panel). Board 62 × 38 mm, glass 49.7 × 37.2 mm, 7-pin 2.54 mm header on the left. No touch.
 - Seeed XIAO ESP32S3 with pre-soldered pins.
 - MG90S ear/gripper servo in the head. The second MG90S (J5 roll) sits in the wrist bracket under the head.
 - Gripper jaws: driven jaw on the ear servo horn, idler jaw on a 625ZZ, TPU tip pads.
 
-## Head A vs head B
+## The 2.0in head (chosen)
 
-Plate G prints both so you can choose. **Head A is the default** in the 3D model and the main STL set; head B is in `hardware/stl/head_option_B/`.
+![2.0in head](images/head_2in.png)
 
-![Head A vs head B](images/heads_A_vs_B.png)
+| | |
+|---|---|
+| Files | `13_head_front_2in`, `14_head_back_2in`, `15_xiao_bar`, `16_ear_servo_strap`, `24_screen_clamp_L`, `24_screen_clamp_R` |
+| Shell | 69 × 54 mm face |
+| Screen | Glass in a pocket behind a 44 × 34 window, board held by 2 printed clamp bars (4 × M2×6 into posts) |
+| XIAO | Pocket in the back wall, USB-C flush in the right side wall, hold-down bar (1 × M2×6) |
+| Ear servo | On seat pads through the back wall, strap across its bottom (2 × M2×6) |
+| Closing | Back slides into the front on its side blocks, 2 × M2×6 from each side |
+| Gripper | Same idler post and jaws as before |
 
-| | Head A v3 | Head B |
-|---|---|---|
-| Files | `13_head_front_v3`, `14_head_back_v3`, `15_xiao_bar`, `16_ear_servo_strap` | `head_option_B/*` |
-| Size | 85.3 × 57.4 mm face | 69 × 54 mm face |
-| Screen | Recessed bezel (window 60 × 46), board on 4 posts, glass against the bezel | Screen held by two printed clamps (L/R) |
-| XIAO | Pocket in the back wall, USB-C flush in the right side wall, hold-down bar | Same bar design |
-| Closing | Back slides into the front on 4 side blocks, 4 × M2×6 from the sides | |
+Build steps: [assembly.md](assembly.md), steps 11–15.
 
-Fill in the empty cells when B is assembled. Head B's screen position (picture offset) hasn't been measured yet.
+Still to check on the real part: where the picture sits in the window (the screen's offset), and that your module's board size and header side match (62 × 38, header on the left).
+
+## Head A (2.8in, not used)
+
+The first head was built around the Waveshare 2.8" resistive touch LCD (85.3 × 57.4 mm face). It's kept in `hardware/stl/head_option_A_2.8in/` for reference only.
+
+![Head A vs the 2.0in head](images/heads_A_vs_B.png)
 
 ## Checked against real CAD
 

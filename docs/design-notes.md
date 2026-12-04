@@ -9,7 +9,7 @@ How the arm is put together and why. Read this before changing a part.
 - **Shoulder, elbow, wrist pitch:** each joint is held on **both sides** of its servo, like the SO-101: plate A screws to the servo horn, plate B screws to the second (passive) horn on the servo's rear idler shaft. No extra bearings or bolts, and both sides can't go out of line.
 - **Forearm:** two halves with J3 and J4 at each end, closed with 7 × M3×12. The LM2596 rides on the outer side under a vented cover.
 - **Wrist bracket:** carries the J5 roll MG90S, seated on 1.05 mm pads and held by a printed strap.
-- **Head:** see [head.md](head.md).
+- **Head:** 2.0in screen, XIAO and ear servo in a 69 × 54 mm shell; see [head.md](head.md).
 
 Servos are held by snug pockets (0.15–0.2 mm clearance per side), a seat wall round the horn and a cover on the rear face. Their own mounting holes are not used.
 

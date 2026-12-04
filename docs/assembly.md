@@ -1,6 +1,6 @@
 # Assembly (Vb11)
 
-Build in this order: servo IDs, base, turntable, shoulder, upper arm, forearm, elbow, wrist, first moves. The head is built on the bench and joined last.
+Build in this order: servo IDs, base, turntable, shoulder, upper arm, forearm, elbow, wrist, first moves, then the roll servo and the 2.0in head (built on the bench, joined last).
 
 In the pictures, parts being fitted are solid and parts already in place are see-through.
 
@@ -119,8 +119,6 @@ Cable: J1 → J2, 247 mm.
 - `center 4`. Wrist bracket straight in line with the forearm.
 - J4 horn on, bracket screwed to both horns (4 + 4 × M3×6).
 - `status`, `torque off`, `scan` → `[1, 2, 3, 4]`.
-- MG90S roll servo (J5) up through the web window, seated on its pads, roll strap under it (2 × M2×6 into the bracket posts).
-- Roll servo red and brown to the LM2596 output. Make up the 3-pin head lead (5 V, GND, roll signal) and pass it through the web slot.
 
 ## 10. First moves
 
@@ -130,24 +128,59 @@ Cable: J1 → J2, 247 mm.
 - Measure the safe range (Arm Doctor → Move → Safe range, or `sweep 60`) and move each joint to both ends while it runs. **J1: stay inside ±90° (1024–3072)** so it doesn't wrap past 0/4095.
 - Record and play a short move to check everything (`record wave.csv 15`, `play wave.csv`).
 
-## 11. Head (on the bench)
+## 11. Roll servo (J5) and 5 V
 
-Head A (default). Head B differences are in [head.md](head.md).
+![Step 11](images/build_steps/step10.jpg)
 
-- Solder the screen wires first.
-- Screen board into the front, glass against the bezel, 4 × M2×6 self-tappers through the board holes into the posts.
-- XIAO into its back-wall pocket with the USB-C in the right-side port; bar over it (tongue into the slot, 1 × M2×6).
-- Ear MG90S through the back wall onto its pads (2 × M2×6 ear screws), strap across its bottom (2 × M2×6).
-- Flash the XIAO over USB-C **before** closing the head (the USB-C stays reachable from the side wall afterwards).
-- Close the head: the back slides into the front on its 4 side blocks, 4 × M2×6 self-tappers from the sides.
-- Jaws: driven jaw on the servo horn (2 × M2×5). Idler jaw on its 625ZZ: push the printed sleeve through the bearing (flange up) and drive an M3×12 into the post until the inner ring is clamped; the jaw must spin freely. TPU pads into both jaws.
-- To run the head on its own, feed 5 V into the head lead.
+- Check the LM2596 output reads 5.0 V before anything is connected to it.
+- Push the MG90S up into the wrist bracket, spline through the web window, ears on the seat pads (2 × M2×5).
+- Roll strap across the servo bottom into the 2 posts (2 × M2×6).
+- Roll servo red and brown to the LM2596 output.
+- Make up the 3-wire head lead (5 V, GND, roll signal) with a 3-pin plug, up through the web slot.
+- Don't fit the round horn yet (step 15).
 
-## 12. Join head and arm
+## 12. Screen into the head front
 
-- Press the round MG90S horn onto the roll servo spline.
-- Set the head on it and screw the head floor to the horn from inside (2 × M2×4).
+![Step 12](images/build_steps/step11.jpg)
+
+- Solder or plug the screen's 7 wires on first.
+- Head front face down. Screen in glass first, header on the left; the glass sits in its pocket behind the 44 × 34 window.
+- The 2 clamp bars across the back of the board, 4 × M2×6 into the posts. Snug only: the glass cracks if forced.
+
+## 13. XIAO and ear servo into the head back
+
+![Step 13](images/build_steps/step12.jpg)
+
+- XIAO into its back-wall pocket, USB-C out through the right-side port. Hold-down bar over it: tongue into the slot, 1 × M2×6.
+- Ear MG90S through the back wall onto its seat pads (2 × M2×6 ear screws), strap across its bottom (2 × M2×6).
+- Wire the screen, the ear servo and the head lead to the XIAO (pin map in [head.md](head.md) once it's fixed).
+- Flash the XIAO over USB-C now. The port stays reachable from the side once the head is closed.
+
+## 14. Close the head, fit the jaws
+
+![Step 14](images/build_steps/step13.jpg)
+
+- Slide the back into the front on its side blocks, no wire pinched. 2 × M2×6 from each side.
+- Screw the double-arm horn to the driven jaw (2 × M2×5), press it onto the ear servo spline.
+- Idler jaw: 625ZZ into the jaw, printed sleeve through the bearing (flange up), M3×12 into the post until the inner ring is clamped. The jaw must spin freely.
+- TPU pads into both jaw tips.
+- To test the head alone, feed 5 V into the head lead.
+
+## 15. Head onto the arm
+
+![Step 15](images/build_steps/step14.jpg)
+
+- Centre the roll servo from the XIAO (90°). No firmware yet: fit the horn facing forward and re-seat it later.
+- Press the round MG90S horn onto the roll spline.
 - Feed the head lead up through the kidney slot in the head floor and plug it in.
+- Set the head on the horn facing forward and screw the floor to the horn from inside (2 × M2×4).
+
+## 16. Whole-arm check
+
+- Torque off: move J4 by hand end to end with the head on. Nothing catches, the head lead doesn't pull.
+- Turn the head by hand ±90° (power off): the lead must not pull tight.
+- `limit 40`, then measure the safe range again: the head changes the safe ends of J3 and J4.
+- Power the head and check the face, ears and roll.
 
 ## Cables
 

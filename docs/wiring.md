@@ -14,7 +14,7 @@ Laptop ──USB-C──► Waveshare Bus Servo Adapter (A) ◄── 12 V 5 A b
                                                  J5 roll MG90S     3-pin head lead (5 V, GND, roll signal)
                                                                         │
                                                                         ▼
-                                                         Head: XIAO ESP32S3, 2.8" screen, ear MG90S
+                                                         Head: XIAO ESP32S3, 2.0" screen, ear MG90S
 ```
 
 - One 12 V supply powers everything. The bus only answers with 12 V plugged in.
@@ -56,6 +56,6 @@ Joint loops checked over their full range: J1 ±90° (tightest bend 5 mm), J2 �
 
 The screen wiring and XIAO pin map are not fixed yet (no head firmware). When you decide them, add a pin table here. Things already decided:
 
-- Screen: Waveshare 2.8" resistive touch LCD, SPI, 5 V in, 3.3 V logic.
+- Screen: 2.0" IPS TFT, 240 × 320, SPI (GMT020-02), 7-pin header. No touch.
 - XIAO ESP32S3 with pre-soldered pins.
 - Ear servo and roll servo signals both come from the XIAO.

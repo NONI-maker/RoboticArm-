@@ -19,6 +19,12 @@ Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 
 ## Vb11 (December 2026), current
 
+### Head: 2.0in screen chosen (Dec 4)
+- The head with the 2.0in IPS TFT (GMT020-02) is the one in use: 69 × 54 mm face, 44 × 34 window, screen held by 2 printed clamp bars.
+- Same back layout as head A v3: XIAO pocket with USB-C flush in the right side, ear MG90S on pads with a strap, gripper idler post.
+- Head files renumbered: `13_head_front_2in`, `14_head_back_2in`, `15_xiao_bar`, `16_ear_servo_strap`, `24_screen_clamp_L/R`. The 2.8in head A moved to `head_option_A_2.8in/`.
+- Build steps 11–16 added (roll servo, screen, XIAO and ear servo, closing the head and jaws, head onto the arm, whole-arm check). 3D viewer updated.
+
 ### Base v10, lid v11, platter + yoke v4, hub v3, J1 cover v2
 - Fixes from the first base print: cracks, loose joins, soft clamp corners, broken J1 pocket wall.
 - Every part one solid body, walls at least 0.44 mm, hairline gaps closed.

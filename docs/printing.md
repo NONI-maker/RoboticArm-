@@ -25,9 +25,9 @@ Open these in Bambu Studio or PrusaSlicer. They are already arranged and each st
 |---|---|
 | [`PLATE_1_base_tub_v10_P2S.3mf`](../hardware/plates/PLATE_1_base_tub_v10_P2S.3mf) | Base tub v10 (black) |
 | [`PLATE_2_lid_platter_hub_j1cover_P2S.3mf`](../hardware/plates/PLATE_2_lid_platter_hub_j1cover_P2S.3mf) | Lid v11, platter + yoke v4, hub v3, J1 cover v2 |
-| [`PLATE_G_heads_A_B_bracket_clamps_P2S.3mf`](../hardware/plates/PLATE_G_heads_A_B_bracket_clamps_P2S.3mf) | Head A and head B (both halves, bars, straps, screen clamps), wrist bracket v2 on its U edge, roll strap, adapter clamp kit |
+| [`PLATE_G_heads_A_B_bracket_clamps_P2S.3mf`](../hardware/plates/PLATE_G_heads_A_B_bracket_clamps_P2S.3mf) | Both heads (2.0in and 2.8in), wrist bracket v2 on its U edge, roll strap, adapter clamp kit. To print only the 2.0in head, delete the 2.8in head parts (the larger shell, its bar and strap) before slicing, or print the single STLs. |
 
-The arm plates, forearm, LM2596 cover, jaws, sleeve, pads and shims have no ready plate: put the single STLs on a plate yourself (they were not changed in the latest round).
+The arm plates, forearm, LM2596 cover, jaws, sleeve, pads and shims have no ready plate: put the single STLs on a plate yourself.
 
 ![Plate G](images/plate_G_preview.png)
 
@@ -55,10 +55,10 @@ Sizes are as the part sits on the bed. Mass is from the model at 0.5 g per cm³ 
 | [`10_forearm_rear.stl`](../hardware/stl/10_forearm_rear.stl) | Forearm rear half | white PLA | 48 × 141 × 14 | 13.8 | Outer skin on the bed. The skin is flat now (no pivot bosses), with two Ø21.2 holes for the passive horns. Inside: recesses for the servos' rear blocks and pins. |
 | [`11_lm2596_cover.stl`](../hardware/stl/11_lm2596_cover.stl) | LM2596 buck cover (vented) | grey PLA | 37.2 × 55.8 × 17.8 | 3.2 | Vented top on the bed, open side and screw ears up. Prints without supports; the vent slots bridge. |
 | [`12_wrist_bracket_v2.stl`](../hardware/stl/12_wrist_bracket_v2.stl) | Wrist bracket v2 (carries the J5 roll MG90S) | white PLA | 67.1 × 53.2 × 37 | 15.3 | On its side: the U (both cheek edges and the web edge) flat on the bed, so every layer is a full U and the cheek-to-web corners are never split between layers. Build-plate supports only under the 2 strap posts. 4 walls, 25% infill recommended. |
-| [`13_head_front_v3.stl`](../hardware/stl/13_head_front_v3.stl) | Head A front v3 (screen bezel) | white PLA | 85.3 × 57.4 × 22 | 8.7 | Face down on the bed, posts up. No supports. |
-| [`14_head_back_v3.stl`](../hardware/stl/14_head_back_v3.stl) | Head A back v3 (XIAO pocket, ear servo) | white PLA | 85.3 × 57.4 × 30.2 | 25.2 | Back face down. Supports under the back wall and in the horn recess, as before. |
-| [`15_xiao_bar.stl`](../hardware/stl/15_xiao_bar.stl) | XIAO hold-down bar | white PLA | 26.6 × 14.3 × 2.2 | 0.4 | Flat on the bed. No supports. |
-| [`16_ear_servo_strap.stl`](../hardware/stl/16_ear_servo_strap.stl) | Ear servo strap | white PLA | 25.2 × 8 × 2 | 0.3 | Flat on the bed. No supports. |
+| [`13_head_front_2in.stl`](../hardware/stl/13_head_front_2in.stl) | Head front, 2.0in screen (window 44 × 34) | white PLA | 69 × 54 × 22 | 9.6 | Face down on the bed, posts up. No supports. |
+| [`14_head_back_2in.stl`](../hardware/stl/14_head_back_2in.stl) | Head back (XIAO pocket, ear servo, idler post) | white PLA | 69 × 54 × 30.3 | 19.8 | Back face down. Supports under the back wall and in the horn recess, as before. |
+| [`15_xiao_bar.stl`](../hardware/stl/15_xiao_bar.stl) | XIAO hold-down bar | white PLA | 26.6 × 14.3 × 2.2 | 0.3 | Flat on the bed. No supports. |
+| [`16_ear_servo_strap.stl`](../hardware/stl/16_ear_servo_strap.stl) | Ear servo strap | white PLA | 25.2 × 8 × 2 | 0.2 | Flat on the bed. No supports. |
 | [`17_roll_servo_strap.stl`](../hardware/stl/17_roll_servo_strap.stl) | Roll servo strap | white PLA | 8 × 28 × 2 | 0.3 | Flat on the bed. No supports. |
 | [`18_jaw_driven.stl`](../hardware/stl/18_jaw_driven.stl) | Jaw, driven (on the MG90S horn) | light grey PLA | 26 × 82.8 × 6 | 2.8 | Back face on the bed, pad notch and tooth side facing up. Flat plate, no supports. The horn screw heads sit in counterbores on the bed face. |
 | [`19_jaw_idler.stl`](../hardware/stl/19_jaw_idler.stl) | Jaw, idler (on a 625ZZ) | light grey PLA | 25.8 × 81.4 × 6 | 2.4 | Back face on the bed, pad notch and bearing seat facing up. Flat plate, no supports. |
@@ -69,17 +69,17 @@ Sizes are as the part sits on the bed. Mass is from the model at 0.5 g per cm³ 
 | [`23_bearing_shim_0.6mm.stl`](../hardware/stl/23_bearing_shim_0.6mm.stl) | Bearing shim 0.6 mm (start here) | white PLA | 44 × 44 × 0.6 | 0.1 | Flat. Print all four at 0.2 mm layers. Start with 0.6 (0.4 mm gap). If the platter turns freely, try the 0.4 shim for a tighter 0.2 mm gap; if it drags, go thicker. |
 | [`23_bearing_shim_0.8mm.stl`](../hardware/stl/23_bearing_shim_0.8mm.stl) | Bearing shim 0.8 mm (if it drags) | white PLA | 44 × 44 × 0.8 | 0.1 | Flat, 0.2 mm layers. Use if the platter drags on the lid. |
 | [`23_bearing_shim_1.0mm.stl`](../hardware/stl/23_bearing_shim_1.0mm.stl) | Bearing shim 1.0 mm (if it drags) | white PLA | 44 × 44 × 1 | 0.1 | Flat, 0.2 mm layers. Use if the platter still drags with 0.8. |
+| [`24_screen_clamp_L.stl`](../hardware/stl/24_screen_clamp_L.stl) | Screen clamp bar L | white PLA | 5 × 48.1 × 2 | 0.3 | Flat on the bed. No supports. |
+| [`24_screen_clamp_R.stl`](../hardware/stl/24_screen_clamp_R.stl) | Screen clamp bar R | white PLA | 5 × 48.1 × 2 | 0.3 | Flat on the bed. No supports. |
 
-### Head B (alternative)
+### Head A, 2.8in screen (not used, kept for reference)
 
 | File | Part | Colour | Size (mm) | ≈ g | How it sits |
 |---|---|---|---|---:|---|
-| [`B_head_front.stl`](../hardware/stl/head_option_B/B_head_front.stl) | Head B front (alternative head) | white PLA | 69 × 54 × 22 | 8.6 | Face down on the bed. Printed on Plate G. |
-| [`B_head_back.stl`](../hardware/stl/head_option_B/B_head_back.stl) | Head B back (alternative head) | white PLA | 69 × 54 × 30.3 | 17.8 | Back face down. Printed on Plate G. |
-| [`B_screen_clamp_L.stl`](../hardware/stl/head_option_B/B_screen_clamp_L.stl) | Head B screen clamp L | white PLA | 5 × 48.1 × 2 | 0.2 | Flat on the bed. |
-| [`B_screen_clamp_R.stl`](../hardware/stl/head_option_B/B_screen_clamp_R.stl) | Head B screen clamp R | white PLA | 5 × 48.1 × 2 | 0.2 | Flat on the bed. |
-| [`B_xiao_bar.stl`](../hardware/stl/head_option_B/B_xiao_bar.stl) | Head B XIAO bar | white PLA | 26.6 × 14.3 × 2.2 | 0.3 | Flat on the bed. |
-| [`ear_servo_strap_B.stl`](../hardware/stl/head_option_B/ear_servo_strap_B.stl) | Head B ear servo strap | white PLA | 25.2 × 8 × 2 | 0.2 | Flat on the bed. |
+| [`A_head_front_v3.stl`](../hardware/stl/head_option_A_2.8in/A_head_front_v3.stl) | Head A front v3 (2.8in screen, not used) | white PLA | 85.3 × 57.4 × 22 | 7.8 | Face down on the bed, posts up. No supports. |
+| [`A_head_back_v3.stl`](../hardware/stl/head_option_A_2.8in/A_head_back_v3.stl) | Head A back v3 (not used) | white PLA | 85.3 × 57.4 × 30.2 | 22.6 | Back face down. Supports under the back wall and in the horn recess. |
+| [`A_xiao_bar.stl`](../hardware/stl/head_option_A_2.8in/A_xiao_bar.stl) | Head A XIAO bar (not used) | white PLA | 26.6 × 14.3 × 2.2 | 0.3 | Flat on the bed. |
+| [`A_ear_servo_strap.stl`](../hardware/stl/head_option_A_2.8in/A_ear_servo_strap.stl) | Head A ear servo strap (not used) | white PLA | 25.2 × 8 × 2 | 0.2 | Flat on the bed. |
 
 ### Extras (optional)
 
@@ -93,7 +93,7 @@ Sizes are as the part sits on the bed. Mass is from the model at 0.5 g per cm³ 
 ## Print one of each, except
 
 - Bearing shims: print all four (0.4, 0.6, 0.8, 1.0 mm). Start with 0.6; swap after the turntable test in [assembly.md](assembly.md).
-- Head: print head A **or** head B (see [head.md](head.md)). Plate G has both.
+- Head A (2.8in): don't print it. The 2.0in head is the one in use.
 - Extras: only if your base has no screw posts for the bus adapter (the v8 base). Base v10 has posts.
 
 ## Before the big parts

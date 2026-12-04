@@ -31,7 +31,7 @@ Model totals: printed parts about **317 g** (at 0.5 g per cm³), hardware about 
 | 2 | M2×6 cap screw | ISO 4762 socket head | servo ear screw (self-tapping) ×2 |
 | 24 | M3×12 cap screw | ISO 4762 socket head | lid screw ×5 (from the top, into inserts), J1 cover ×4, hub → platter ×3, yoke-cover screw ×4, case screw ×7, gripper idler ×1 |
 | 8 | M3 heat-set threaded insert (HANGLIFE M3×5×4, pack of 100) | brass, OD 5.0 mm, length 4.0 mm; printed hole Ø4.0 with a 0.4 mm lead-in; press in with a soldering iron at about 220 °C | Lid posts in the base ×5 (lid screws), platter underside ×3 (hub screws); spares for later insert holes |
-| 1 | Servo-kit screws | each STS3215 ships with M3×6 horn screws, the M3 horn-centre screw and M2×6 self-tapping case screws | Every horn joint uses the M3×6 from the servo bags: J1 horn → platter ×4, plates A/B and wrist bracket → horns ×24; one centre screw per horn; head: 4 × M2×6 self-tappers through the board into the posts, 4 × M2×6 from the sides to close the head; head v3: + 1 × M2×6 XIAO bar, 2 × M2×6 ear-servo strap, 2 × M2×6 roll-servo strap |
+| 1 | Servo-kit screws | each STS3215 ships with M3×6 horn screws, the M3 horn-centre screw and M2×6 self-tapping case screws | Every horn joint uses the M3×6 from the servo bags: J1 horn → platter ×4, plates A/B and wrist bracket → horns ×24; one centre screw per horn; head: 4 × M2×6 self-tappers through the 2 screen clamp bars into the posts, 4 × M2×6 from the sides to close the head; head v3: + 1 × M2×6 XIAO bar, 2 × M2×6 ear-servo strap, 2 × M2×6 roll-servo strap |
 
 ## Electronics
 
@@ -39,7 +39,7 @@ Model totals: printed parts about **317 g** (at 0.5 g per cm³), hardware about 
 |---:|---|---|---|
 | 1 | Waveshare Bus Servo Adapter (A) | 42 × 33 mm, USB-C to the PC, DC input | Sits in the base pod on 4 posts, 4 × M2×6 (older v8 base: glue-in clamp kit). USB-C, DC jack and terminal at the back. Jumpers on B |
 | 1 | 12 V 5 A power supply, 5.5 × 2.1 mm plug, centre + | any 12 V brick of 3 A or more, centre positive (we use a SANSUN 12 V 5 A) | Into the adapter DC jack; the whole arm runs from it |
-| 1 | Waveshare 2.8in resistive touch LCD (HX8347D, XPT2046, SPI) | board 79.9 × 50.8 mm, holes 74.9 × 45.8, active 57.6 × 43.2; 5 V in, 3.3 V logic | Face. Sits on 4 posts in the head front, glass showing through the open frame |
+| 1 | 2.0in IPS TFT display, 240 × 320, SPI (GMT020-02) | board 62 × 38 mm, glass 49.7 × 37.2 mm, 7-pin 2.54 mm header | Face. Glass in the pocket behind the head-front window, held by 2 printed clamp bars (4 × M2×6) |
 | 1 | XIAO ESP32S3 | 21 × 17.8 mm | Head: screen, ears and wrist roll. The laptop tells it what to do over Wi-Fi; USB only for flashing |
 | 1 | 5 V buck module | LM2596, 43 × 21 mm, set to 5.0 V before mounting | Forearm outer side: clicks onto 2 pins and 2 snap hooks, vented cover with 2 × M3×6. 5 V for the roll servo and the head |
 | 1 | USB-C cable, slim plug | plug body ≤ 12 × 7 mm; the 13 × 7.5 window lines up with the adapter port | Adapter to the PC, plugged straight through the base wall |
@@ -73,3 +73,4 @@ Model totals: printed parts about **317 g** (at 0.5 g per cm³), hardware about 
 - Don't mix 7.4 V and 12 V STS3215 servos on one bus. All four arm servos are the 12 V C018.
 - Every STS3215 ships as ID 1. Set IDs 1–4 one servo at a time before assembly ([software.md](software.md)).
 - The bus only answers with the 12 V supply plugged into the adapter, even if USB is connected.
+- The head uses the 2.0in screen. The 2.8in Waveshare head (A) is kept in `hardware/stl/head_option_A_2.8in/` but isn't used.
