@@ -2,6 +2,21 @@
 
 Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 
+## Camera control (branch `cameracontrol`, December 2026)
+
+- Follow page in Arm Doctor (`software/follow/`, http://127.0.0.1:8765/follow/): the laptop webcam finds your face and hands (p5.js + ml5.js), and the base turns to follow you.
+- Hand signs: a thumbs-up plays a happy move, a middle finger an angry one.
+- Moods from the camera (awake, happy, surprised, sleepy, asleep, angry), and optional eyes on a LilyGO T-Display-S3 (`software/follow/TrackEyes/`).
+- `arm_doctor.py`: new Follow section (`follow_start`, `follow_frame`, `follow_stop`, `follow_settings`). Same safety rules as playback, plus a watchdog and a temperature stop. Goals go out as one SYNC WRITE broadcast.
+- J1: safe travel 1707–4038 and front 3091 (facing the laptop), measured by hand.
+- Joint directions: `software/follow_settings.json`.
+- Mac launcher: `software/ARM_DOCTOR.command`.
+- Happy move twice as fast (about 1.2 s); the angry move is bigger and easier to see. While a move plays, J1 and J4 run at speed 800 / acceleration 50, then go back to 400 / 20.
+- Moves 4, follow my hand: inverse kinematics moves the head with your hand (left/right, up/down, closer/farther) inside a small safe box, head level. Hand follow × (1–3) scales the box and the base turn.
+- Two hands in view: Moves 4 locks onto one (the closest when it first appears) and keeps it until it's gone for 0.5 s.
+- Moves 5, drag the arm: side and top views with the real arm drawn live (green), blue handles to drag it, and a button to keep the pose as the Moves 4 default. Default is more upright: forearm 65° from vertical.
+- J4 direction flipped to −1 after checking on the real arm.
+
 ## Vb11 (December 2026), current
 
 ### Base v10, lid v11, platter + yoke v4, hub v3, J1 cover v2

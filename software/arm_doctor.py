@@ -439,6 +439,215 @@ ACTIONS = {"ports": act_ports, "scan": act_scan, "widescan": act_widescan, "stat
            "torque": act_torque, "hold": act_hold, "setid": act_setid, "limit": act_limit, "move": act_move}
 
 
+# ================================================================ Follow (added for the camera page)
+# The page at /follow/ (laptop camera, face + hand tracking, moods) sends the four joint angles in degrees
+# 20 times a second. This worker turns them into servo steps and drives the arm, with the same safety rules
+# as playback: 40% torque, speed 400, acceleration 20, safe ranges, no jumps over 1500 steps.
+# Joint angles (degrees, 0 = upright, the way the horns were fitted at 2048):
+#   J1 + = the arm turns to its own left;  J2, J3, J4 + = tips toward the front (the way the arm faces).
+# Which way each servo turns for "+" is measured once with the page's direction check -> follow_settings.json.
+FOLLOW_DIR = os.path.join(HERE, "follow")
+FOLLOW_SETTINGS = os.path.join(HERE, "follow_settings.json")
+STEPS_PER_DEG = 4096 / 360
+J1_SAFE = (1707, 4038)        # the base's safe travel, measured by hand (Jin, Dec 4); follow_settings.json "j1_range" overrides
+J1_FRONT = 3091               # base position that faces the person at the laptop; follow_settings.json "j1_front" overrides
+FOLLOW_HZ, HOLD_AFTER, PARK_AFTER, HOT_C = 20, 1.0, 10.0, 60
+FAST_JOINTS, FAST_SPEED, FAST_ACC = (1, 4), 800, 50   # base + wrist, only while the page asks (the happy dance, ~1.2 s)
+F = {"target": {}, "t": 0.0, "end": False, "sent": {}, "temp": {}, "refused": 0, "sign": {}, "fast": False}
+GUESS_J4 = 15                 # deg: until the wrist's direction is checked, it only nods this far
+
+
+def load_follow_settings():
+    try:
+        with open(FOLLOW_SETTINGS) as f: s = json.load(f)
+    except Exception:
+        s = {}
+    s.setdefault("sign", {})
+    return s
+
+
+def follow_limits():
+    lim = load_limits()
+    j1 = load_follow_settings().get("j1_range") or J1_SAFE
+    lo, hi = lim.get(1, tuple(j1))
+    lim[1] = (max(lo, int(j1[0])), min(hi, int(j1[1])))
+    return lim
+
+
+def follow_zero(s):
+    """Servo position for 0 deg on each joint: the base faces you; the others are straight up (2048)."""
+    return {1: int(s.get("j1_front", J1_FRONT)), 2: 2048, 3: 2048, 4: 2048}
+
+
+def _send_goals(b, goals):
+    """All goals in one broadcast packet. Servos don't answer a broadcast, so no reply is left waiting in the port
+    (a reply nobody reads gets mistaken for the next reading's answer: that was the IndexError)."""
+    if not goals: return
+    if DEMO:
+        for i, p in goals.items(): b.goal_nowait(i, p)
+        return
+    gw = scs.GroupSyncWrite(b.ph, b.pk, ADDR_GOAL, 2)
+    for i, p in goals.items(): gw.addParam(i, [scs.SCS_LOBYTE(p), scs.SCS_HIBYTE(p)])
+    gw.txPacket()
+
+
+def _read_safe(b):
+    """Positions, after throwing away anything stale in the port; a garbled answer counts as no answer."""
+    if not DEMO:
+        try: b.ph.ser.reset_input_buffer()
+        except Exception: pass
+    try:
+        return _read_all(b)
+    except Exception:
+        return None
+
+
+def _glide(b, goals, what):
+    """Send every joint to its goal at the slow speed and wait until it's there (8 s at most)."""
+    W["msg"] = what
+    for i in FAST_JOINTS:                                       # in case the happy dance had sped them up
+        b.w(i, ADDR_ACC, SLOW_ACC); b.w(i, ADDR_SPEED, SLOW_SPEED, 2)
+    for i, p in goals.items(): b.w(i, ADDR_GOAL, p, 2)
+    t = time.time()
+    while time.time() - t < 8:
+        if W["stop"].is_set(): return False
+        pos = _read_safe(b)
+        if pos is None: time.sleep(0.05); continue
+        W["pos"] = pos
+        if all(i in pos and abs(pos[i] - g) <= 25 for i, g in goals.items()): return True
+        time.sleep(0.05)
+    W["error"] = f"Couldn't reach the pose in 8 s ({what}): blocked, or the torque limit is too low. Torque turned off."
+    W["stop"].set(); return False
+
+
+def _follow(b, limit_pct=40):
+    s = load_follow_settings()
+    F["sign"] = {i: int(s["sign"].get(str(i), 0)) for i in JOINTS}   # the page's Flip / direction check update it live
+    lim = follow_limits()
+    clamp = lambda i, p: max(lim.get(i, (0, 4095))[0], min(lim.get(i, (0, 4095))[1], int(round(p))))
+    W["msg"] = "Starting…"
+    pos = _read_all(b)
+    missing = [i for i in JOINTS if i not in pos]
+    if missing: W["error"] = f"No answer from {', '.join(NAMES[i] for i in missing)}. Check the 12 V supply and the cables."; return
+    for i in JOINTS:                                            # hold where it is first, so torque-on can't jump
+        b.w(i, ADDR_TORQUE_LIMIT, limit_pct * 10, 2); b.w(i, ADDR_ACC, SLOW_ACC); b.w(i, ADDR_SPEED, SLOW_SPEED, 2)
+        b.w(i, ADDR_GOAL, pos[i], 2); b.w(i, ADDR_TORQUE, 1)
+    zero = follow_zero(s)
+    home = {i: clamp(i, zero[i]) for i in JOINTS}               # base facing you, the rest straight up
+    if not _glide(b, home, "Moving slowly to face you…"): return
+    sent = dict(home); F.update(sent=sent, refused=0)
+    W["msg"] = "Following"
+    last_read = last_temp = 0.0
+    bad = 0                                                     # readings in a row that came back garbled
+    fast = False                                                # base + wrist at FAST_SPEED right now?
+    while not W["stop"].is_set():
+        t0 = time.time()
+        if F["end"]:
+            _glide(b, home, "Stopped: back to facing you"); W["msg"] = "Stopped. Facing you, upright, holding (Torque OFF to relax)."; return
+        age = t0 - F["t"]
+        if age > PARK_AFTER:
+            _glide(b, home, "No word from the page"); W["msg"] = f"No word from the page for {PARK_AFTER:.0f} s: back to facing you, holding."; return
+        if age <= HOLD_AFTER:                                   # older than that: hold still, send nothing
+            out = {}
+            for i in JOINTS:
+                deg = F["target"].get(i)
+                if deg is None: continue
+                sg = F["sign"].get(i, 0)
+                if sg not in (1, -1):              # direction not checked yet:
+                    if i in (2, 3): continue       #   shoulder and elbow stay upright (a wrong guess could hit the desk)
+                    sg = 1                         #   base and wrist: a guess (Flip on the page if it's wrong)
+                    if i == 4: deg = max(-GUESS_J4, min(GUESS_J4, deg))
+                p = clamp(i, zero[i] + sg * float(deg) * STEPS_PER_DEG)
+                if abs(p - sent[i]) > 1500: F["refused"] += 1; continue    # same rule as playback
+                if p != sent[i]: out[i] = p
+            _send_goals(b, out); sent.update(out)
+        want_fast = F["fast"] and age <= HOLD_AFTER
+        if want_fast != fast:                                   # the dance starts or ends: base + wrist speed up / back
+            for i in FAST_JOINTS:
+                b.w(i, ADDR_ACC, FAST_ACC if want_fast else SLOW_ACC)
+                b.w(i, ADDR_SPEED, FAST_SPEED if want_fast else SLOW_SPEED, 2)
+            fast = want_fast
+        if t0 - last_read > 0.25:
+            pos = _read_safe(b); last_read = t0
+            if pos is None:
+                bad += 1
+                if bad >= 12:                                   # 3 s of garbled answers: stop safely
+                    W["error"] = "The servos' answers keep coming back garbled. Check the cables. Torque turned off."
+                    W["stop"].set(); return
+            else:
+                bad = 0; W["pos"] = pos
+        if t0 - last_temp > 2:
+            for i in JOINTS:
+                try:
+                    v, _ = b.r1(i, ADDR_TEMP)
+                    if v is not None: F["temp"][i] = v
+                except Exception:
+                    pass
+            last_temp = t0
+            hot = [i for i, v in F["temp"].items() if v >= HOT_C]
+            if hot:
+                _glide(b, home, "Too hot"); W["msg"] = f"{', '.join(NAMES[i] for i in hot)} reached {HOT_C} °C: stopped, facing you, holding."; return
+        time.sleep(max(0.0, 1 / FOLLOW_HZ - (time.time() - t0)))
+
+
+def adapter_port():
+    p = [x["device"] for x in act_ports({})["ports"] if x["adapter"]]
+    return p[0] if p else None
+
+
+def act_follow_start(q):
+    port = q.get("port") or adapter_port()
+    if not port: raise BusError("Can't find the arm's USB adapter. Check its USB cable.")
+    F.update(target={}, t=time.time(), end=False, sent={}, temp={}, refused=0, fast=False)
+    start_worker("follow", port, _follow, limit_pct=60 if int(q.get("limit", 40)) >= 60 else 40)
+    return {"ok": True, "port": port}
+
+
+def act_follow_frame(q):
+    t = q.get("q") or {}
+    F["target"] = {i: float(t[k]) for i, k in zip(JOINTS, ("q1", "q2", "q3", "q4"))
+                   if isinstance(t.get(k), (int, float)) and -180 <= t[k] <= 180}      # also drops NaN
+    F["t"] = time.time()
+    F["fast"] = bool(q.get("fast"))
+    following = busy() and W["mode"] == "follow"
+    return {"following": following, "msg": W["msg"], "error": W["error"], "pos": W["pos"], "sent": F["sent"],
+            "temp": F["temp"], "refused": F["refused"]}
+
+
+def act_follow_stop(q):
+    if busy() and W["mode"] == "follow": F["end"] = True
+    return {"ok": True}
+
+
+def act_follow_settings(q):
+    s = load_follow_settings()
+    if isinstance(q.get("sign"), dict):
+        for k, v in q["sign"].items():
+            if str(k) in ("1", "2", "3", "4") and int(v) in (1, -1, 0):
+                s["sign"][str(k)] = int(v)
+                if busy() and W["mode"] == "follow": F["sign"][int(k)] = int(v)     # takes effect while following
+        with open(FOLLOW_SETTINGS, "w") as f: json.dump(s, f, indent=2)
+    lim = follow_limits()
+    return {"sign": s["sign"], "limits": {str(k): v for k, v in lim.items()}, "front": follow_zero(s)[1]}
+
+
+ACTIONS_JOBS.update({"follow_start": act_follow_start, "follow_frame": act_follow_frame,
+                     "follow_stop": act_follow_stop, "follow_settings": act_follow_settings})
+
+
+def follow_file(path):
+    """/follow/... -> a file from the follow folder (the camera page)."""
+    from urllib.parse import unquote
+    name = unquote(path.split("?")[0][len("/follow/"):]) or "index.html"
+    f = os.path.normpath(os.path.join(FOLLOW_DIR, name))
+    types = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".css": "text/css",
+             ".json": "application/json", ".png": "image/png", ".jpg": "image/jpeg"}
+    ext = os.path.splitext(f)[1]
+    if f.startswith(FOLLOW_DIR + os.sep) and ext in types and os.path.isfile(f):
+        with open(f, "rb") as fh: return fh.read(), types[ext]
+    return None, None
+
+
 # ---------------------------------------------------------------- web server
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -450,6 +659,11 @@ class H(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path in ("/", "/index.html"): return self.send(200, PAGE.replace("__DEMO__", "true" if DEMO else "false"), "text/html; charset=utf-8")
+        if self.path == "/follow":
+            self.send_response(301); self.send_header("Location", "/follow/"); self.end_headers(); return
+        if self.path.startswith("/follow/"):
+            data, ctype = follow_file(self.path)
+            if data is not None: return self.send(200, data, ctype)
         if self.path == "/model":
             f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hardware", "viewer", "vb11.html")
             if os.path.isfile(f):
@@ -546,7 +760,8 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
   <h1>🐰 Bunny Arm</h1><span class="tabs"><button data-mode="build" class="on">Build</button><button data-mode="check">Check</button><button data-mode="move">Move</button></span>
   <label>Port <select id="port"></select></label><button id="refreshPorts" style="background:#2b2a27;color:#fff;border-color:#555">↻</button>
   <span id="conn" class="pill">not checked</span>
-  <a href="/model" target="_blank" style="color:#fff;text-decoration:none;border:1px solid #555;border-radius:8px;padding:6px 12px">3D model ↗</a><span class="sp"></span>
+  <a href="/model" target="_blank" style="color:#fff;text-decoration:none;border:1px solid #555;border-radius:8px;padding:6px 12px">3D model ↗</a>
+  <a href="/follow/" target="_blank" style="color:#fff;text-decoration:none;border:1px solid #555;border-radius:8px;padding:6px 12px">Follow ↗</a><span class="sp"></span>
   <button id="lockAll" title="Locks every joint where it is now (40% torque)" style="background:#2b2a27;color:#fff;border-color:#555">🔒 Lock all</button><button class="danger" id="estop" title="Turns torque off on J1-J4">■ Torque OFF</button>
 </header>
 <main id="buildMode">
