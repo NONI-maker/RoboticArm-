@@ -2,6 +2,16 @@
 
 Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 
+## Camera control (branch `cameracontrol`, December 2026)
+
+- Follow page in Arm Doctor (`software/follow/`, http://127.0.0.1:8765/follow/): the laptop webcam finds your face and hands (p5.js + ml5.js), and the base turns to follow you.
+- Hand signs: a thumbs-up plays a happy move, a middle finger an angry one.
+- Moods from the camera (awake, happy, surprised, sleepy, asleep, angry), and optional eyes on a LilyGO T-Display-S3 (`software/follow/TrackEyes/`).
+- `arm_doctor.py`: new Follow section (`follow_start`, `follow_frame`, `follow_stop`, `follow_settings`). Same safety rules as playback, plus a watchdog and a temperature stop. Goals go out as one SYNC WRITE broadcast.
+- J1: safe travel 1707–4038 and front 3091 (facing the laptop), measured by hand.
+- Joint directions: `software/follow_settings.json`.
+- Mac launcher: `software/ARM_DOCTOR.command`.
+
 ## Vb11 (December 2026), current
 
 ### Base v10, lid v11, platter + yoke v4, hub v3, J1 cover v2

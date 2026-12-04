@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Bunny Arm · Follow</title>
+    <script src="https://cdn.jsdelivr.net/npm/p5@1.11.1/lib/p5.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/ml5@1.2.1/dist/ml5.min.js"></script>
+    <style>
+      html, body { margin: 0; padding: 0; background: #ecebe6; font-family: Helvetica, Arial, sans-serif; color: #141414; }
+      canvas { display: block; }
+      .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 10px; }
+      .bar button { font: inherit; font-size: 14px; padding: 6px 12px; border-radius: 8px; border: 1px solid #bbb; background: #fff; cursor: pointer; }
+      .bar button.go { background: #1f6f3f; color: #fff; border-color: #1f6f3f; }
+      .bar button.stop { background: #d7261e; color: #fff; border-color: #d7261e; font-weight: bold; }
+      .bar label { font-size: 14px; }
+      .panel { margin: 8px 10px 16px; padding: 10px 12px; background: #f6f5f1; border-radius: 10px; font-size: 14px; max-width: 1156px; }
+      .panel h3 { margin: 0 0 6px; font-size: 15px; }
+      .row { display: flex; gap: 8px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
+      .row b { width: 110px; }
+      .row button { font: inherit; padding: 4px 10px; border-radius: 7px; border: 1px solid #bbb; background: #fff; cursor: pointer; }
+      .muted { color: #777; }
+    </style>
+  </head>
+  <body>
+    <main></main>
+    <script src="sketch.js"></script>
+  </body>
+</html>

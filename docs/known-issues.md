@@ -4,8 +4,8 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 
 ## Calibration and control
 
-- [ ] **J1 safe range is invalid.** J1 wrapped past 0/4095 during the sweep. Re-run the safe range, keeping J1 within ±90° (1024–3072).
-- [ ] **Joint directions not measured.** Move each joint +100 steps and note which way it turns; fill in [software.md](software.md).
+- [ ] **J1 safe range in `desk_arm_calibration.json` is invalid.** J1 wrapped past 0/4095 during the sweep. Measured by hand since: 1707–4038 (the Follow page uses this as `J1_SAFE`). Re-run the safe range so the file matches.
+- [x] **Joint directions.** Set with the Follow page's direction check and Flip buttons, saved in `software/follow_settings.json`.
 - [ ] Record a Rest / Fold pose on the real arm and add it to `software/`.
 - [ ] Map the model poses (Bunny, Ready, Look…) to servo steps once directions are known.
 
@@ -18,8 +18,10 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 
 ## Person following
 
-- [ ] Where the laptop sits relative to the arm (behind or beside, distance, camera height vs the base). Needed for the follow code.
-- [ ] Follow loop: webcam → person position → J1 yaw (and J2/J3 for height) → `desk_arm_bus`-style moves with the safety checks in [software.md](software.md).
+- [x] Where the laptop sits: the base faces the person at the laptop at J1 = 3091 (`J1_FRONT` in `arm_doctor.py`) on the build desk.
+- [x] Follow loop: the Follow page (`software/follow/`) finds your face with the webcam, and Arm Doctor drives J1 with the safety checks in [software.md](software.md).
+- [ ] Try Moves 2 (head tilt) and Moves 3 (bunny / nap poses on J2–J3) on the real arm.
+- [ ] Head screen: send the eye messages through Arm Doctor (USB now, the head's Wi-Fi later) instead of from the browser.
 
 ## Simulation (idea)
 

@@ -1,6 +1,6 @@
 # Software
 
-Everything runs on a Windows laptop with Python 3. It talks to the four STS3215 servos through the Waveshare adapter over USB.
+Everything runs on a laptop (Windows or Mac) with Python 3. It talks to the four STS3215 servos through the Waveshare adapter over USB.
 
 ## Setup
 
@@ -10,7 +10,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-`ARM_DOCTOR.bat` does exactly this the first time you double-click it, then starts Arm Doctor.
+`ARM_DOCTOR.bat` (Windows) and `ARM_DOCTOR.command` (Mac) do exactly this the first time you double-click them, then start Arm Doctor.
 
 - Libraries: `feetech-servo-sdk` (imported as `scservo_sdk`, the same package LeRobot uses) and `pyserial`. LeRobot itself is not used.
 - Only one program can hold the COM port at a time. Close Arduino IDE, the Feetech tool and any other script first.
@@ -50,7 +50,44 @@ Run from `software/`, e.g. `.venv\Scripts\python.exe desk_arm_bus.py COM3 status
 
 `desk_arm_setup.py` is the older interactive setup script. Arm Doctor and `desk_arm_bus.py` replace it.
 
-## Control interface (for new code, e.g. person following)
+## Follow page (camera control)
+
+The Follow page makes the arm follow you with the laptop's webcam. Open it from **Follow ↗** in Arm Doctor's top bar, or at http://127.0.0.1:8765/follow/. Use Chrome: the page needs the camera, and the optional T-Display link uses Web Serial.
+
+**How it works**
+- The page (`software/follow/`) runs in the browser. It loads p5.js and ml5.js from a CDN, so it needs internet.
+- It finds your face (ml5 faceMesh) and your hands (ml5 handPose), runs the moods, and works out the joint angles.
+- 20 times a second it sends the angles to Arm Doctor (`/api/follow_frame`). Arm Doctor's follow worker turns them into servo steps and drives J1–J4.
+
+**On the page**
+
+| Control | What it does |
+|---|---|
+| Start following | Locks the arm where it is, glides to the start pose (base facing you, the rest upright), then follows. |
+| Stop | Back to the start pose, holding. |
+| Torque OFF (or space) | The arm goes limp. |
+| Base / Head … Flip | Reverses J1 or J4, live. Saved in `follow_settings.json`. |
+| Where it faces ◀ ▶ | Fine-tunes where the base points at you. Saved in the browser. |
+| Moves 1 / 2 / 3 | 1: base only. 2: + head tilt. 3: + mood poses (bunny, nap), which need the direction check for J2–J4. |
+| Direction check | Per joint: moves to 2048, then 2200 (about 13°); you click which way it went. |
+| Hand signs | Thumbs-up: happy move (base wiggles ±10° twice while the head nods). Middle finger: angry move (head back, a short shake, then turned a little away). |
+| Keys | c calibrate the camera, m mirror, w pretend wave, 1 / 2 pretend thumbs-up / middle finger. |
+| Connect T-Display | Optional eyes on a LilyGO T-Display-S3 running `follow/TrackEyes/` (Arduino, TFT_eSPI). |
+
+**Safety in the follow worker** (`_follow` in `arm_doctor.py`)
+- 40% torque limit, speed 400, acceleration 20.
+- Every goal is clamped to the safe ranges. J1 stays within `J1_SAFE` = 1707–4038, measured by hand.
+- Jumps of more than 1500 steps are refused.
+- Goals go out as one SYNC WRITE broadcast. Servos don't reply to a broadcast; unread replies to single writes used to corrupt the next position reading.
+- Watchdog: no frame for 1 s, it holds still; for 10 s, it goes back to the start pose and stops, torque on. Chrome pauses background tabs, so keep the Follow tab in front.
+- At 60 °C it goes back to the start pose and stops.
+- A joint whose direction isn't set: J2 and J3 stay at 2048, and J4 moves at most ±15°.
+
+**Settings**
+- `J1_FRONT` = 3091 in `arm_doctor.py`: the base position that faces the person at the laptop on the build desk. `follow_settings.json` can override it (`j1_front`) and the J1 range (`j1_range`).
+- `follow_settings.json` → `sign`: which way each joint turns, set with the direction check and the Flip buttons.
+
+## Control interface (for new code)
 
 | Item | Value |
 |---|---|
@@ -67,14 +104,14 @@ From `desk_arm_calibration.json`:
 
 | Joint | ID | Safe min | Safe max | Note |
 |---|---|---:|---:|---|
-| J1 base yaw | 1 | 69 | 4036 | **Not valid.** J1 wrapped past 0/4095 during the sweep. Re-run the safe range. Until then keep J1 within 1024–3072 (±90°). |
+| J1 base yaw | 1 | 69 | 4036 | **Not valid.** J1 wrapped past 0/4095 during the sweep. Measured by hand since: 1707–4038, with 3091 facing the laptop (the Follow page uses these). Re-run the safe range so this file matches. |
 | J2 shoulder | 2 | 758 | 3291 | |
 | J3 elbow | 3 | 220 | 3717 | |
 | J4 wrist pitch | 4 | 617 | 3641 | |
 
 **Zero pose (2048 everywhere):** J1 facing forward, J2 upper arm straight up, J3 forearm in line with the upper arm, J4 wrist in line with the forearm.
 
-**Positive direction: not measured yet.** Don't assume it. To find it: power on, `limit 40`, `move N 2148` (about +9°) for each joint, note which way it turns, `center N`. Then fill in the table above.
+**Positive direction:** set for the Follow page with its direction check and Flip buttons, and saved in `follow_settings.json` → `sign`. For other code, check it the same way: power on, `limit 40`, `move N 2148` (about +9°) for each joint, note which way it turns, `center N`.
 
 ### Poses
 

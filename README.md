@@ -1,6 +1,6 @@
 # Bunny Arm (RoboticArm)
 
-A 3D-printed desk robot arm with a screen face. Four Feetech STS3215 bus servos drive the arm, two MG90S micro servos drive the wrist roll and the head, and a XIAO ESP32S3 runs the screen in the head. A Windows laptop controls the arm over USB and, later, follows a person with its webcam.
+A 3D-printed desk robot arm with a screen face. Four Feetech STS3215 bus servos drive the arm, two MG90S micro servos drive the wrist roll and the head, and a XIAO ESP32S3 runs the screen in the head. A laptop (Windows or Mac) controls the arm over USB and follows a person with its webcam.
 
 **Current version: Vb11** (base v10, lid v11, head A v3, wrist bracket v2). Only Vb11 is kept in this repo.
 
@@ -15,9 +15,9 @@ A 3D-printed desk robot arm with a screen face. Four Feetech STS3215 bus servos 
 |---|---|
 | Mechanical design (Vb11) | Done. All parts printable on a Bambu P2S. |
 | Arm (J1–J4) | Built and moving on the first base print (safe ranges recorded). Base v10 / lid v11 is the reprint that fixes the cracks and loose corners of that print. |
-| Calibration | J2–J4 safe ranges measured. **J1 needs a re-sweep.** Positive direction of each joint not measured yet. |
+| Calibration | J2–J4 safe ranges measured. J1 measured by hand (1707–4038); `desk_arm_calibration.json` still needs a J1 re-sweep. Joint directions set with the Follow page (`software/follow_settings.json`). |
 | Head | Two designs; Plate G prints both to choose from (A is the default in the model). **No head firmware yet.** |
-| Person following | Not started. Plan: laptop webcam + Python. |
+| Person following | Working (branch `cameracontrol`): the Follow page in Arm Doctor uses the laptop webcam. The base follows your face; a thumbs-up and a middle finger play moves. Head tilt and the mood poses aren't tried on the real arm yet. |
 
 Full list: [docs/known-issues.md](docs/known-issues.md).
 
@@ -79,6 +79,10 @@ software/
   desk_arm_bus.py       command-line tool (scan, status, move, center, limit, record, play)
   desk_arm_setup.py     interactive ID setup (older tool)
   ARM_DOCTOR.bat        Windows launcher
+  ARM_DOCTOR.command    Mac launcher
+  follow/               Follow page (camera control): laptop webcam, face and hand tracking, moods
+    TrackEyes/          optional eyes on a LilyGO T-Display-S3 (Arduino)
+  follow_settings.json  joint directions for the Follow page
   desk_arm_calibration.json   measured safe ranges
   recordings/           recorded moves (CSV, 20 Hz)
   agent_prompts/        step-by-step prompts for running bench sessions with a coding agent
