@@ -1,0 +1,14 @@
+# Laptop software
+
+- `ARM_DOCTOR.bat`: double-click on Windows. First run creates `.venv` and installs `requirements.txt`, then opens Arm Doctor at http://127.0.0.1:8765.
+- `arm_doctor.py`: the web app (Build, Check, Move). `--demo` runs it with fake servos.
+- `desk_arm_bus.py`: command-line tool (`scan`, `status`, `limit`, `center`, `move`, `torque`, `sweep`, `record`, `play`).
+- `desk_arm_setup.py`: older interactive setup script.
+- `desk_arm_calibration.json`: safe ranges per joint (J1 needs a re-sweep).
+- `recordings/`: recorded moves, 20 Hz CSV in servo steps.
+- `app_img/`: pictures for the Build tab.
+- `agent_prompts/`: prompts for bench sessions with a coding agent.
+
+Arm Doctor reads `../hardware/stl/` and `../hardware/viewer/vb11.html`, so keep this folder inside the repo.
+
+Full guide: [docs/software.md](../docs/software.md).

@@ -1,0 +1,936 @@
+#!/usr/bin/env python3
+"""Arm Doctor: a checklist app for the Bunny Arm servo bus.
+
+Run:   .\\.venv\\Scripts\\python.exe arm_doctor.py          (opens http://127.0.0.1:8765 in your browser)
+Demo:  .\\.venv\\Scripts\\python.exe arm_doctor.py --demo   (fake servos, to try the app without the arm)
+
+Only one program can use the COM port at a time: close Codex runs, the Arduino IDE and the Feetech tool first.
+Moves are limited to 1900 / 2048 / 2200 at a 40% torque limit.
+"""
+import json, os, sys, threading, time, webbrowser, random
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+DEMO = "--demo" in sys.argv
+HOST, PORT_HTTP = "127.0.0.1", 8765
+BAUD = 1_000_000
+JOINTS = [1, 2, 3, 4]
+NAMES = {1: "J1 base", 2: "J2 shoulder", 3: "J3 elbow", 4: "J4 wrist"}
+ADDR_TORQUE, ADDR_ACC, ADDR_GOAL, ADDR_SPEED, ADDR_TORQUE_LIMIT = 40, 41, 42, 46, 48
+ADDR_ID, ADDR_LOCK = 5, 55
+ADDR_POS, ADDR_LOAD, ADDR_VOLT, ADDR_TEMP = 56, 60, 62, 63
+SLOW_SPEED, SLOW_ACC = 400, 20
+ALLOWED_POS = {1900, 2048, 2200}
+LOCK = threading.Lock()
+
+if not DEMO:
+    try:
+        import scservo_sdk as scs
+        from serial.tools import list_ports
+    except ImportError:
+        sys.exit("Missing packages. Run:  .\\.venv\\Scripts\\python.exe -m pip install feetech-servo-sdk pyserial")
+
+
+# ---------------------------------------------------------------- bus access
+class BusError(Exception):
+    pass
+
+
+class Bus:
+    """Opens the port for one request and closes it again, so the app never blocks other tools for long."""
+    def __init__(self, port, baud=BAUD):
+        self.ph = scs.PortHandler(port)
+        self.pk = scs.PacketHandler(0)
+        try:
+            ok = self.ph.openPort()
+        except Exception as e:
+            raise BusError(f"Can't open {port}: {e}. Close Codex, the Arduino IDE or any other program using it.")
+        if not ok:
+            raise BusError(f"Can't open {port}. Another program has it open (Codex, Arduino IDE, Feetech tool), or the port name is wrong.")
+        if not self.ph.setBaudRate(baud):
+            self.close(); raise BusError(f"Can't set {baud} baud on {port}.")
+
+    def close(self):
+        try: self.ph.closePort()
+        except Exception: pass
+
+    def ping(self, i):
+        model, res, err = self.pk.ping(self.ph, i)
+        return model if res == scs.COMM_SUCCESS else None
+
+    def r1(self, i, a):
+        v, res, err = self.pk.read1ByteTxRx(self.ph, i, a)
+        return (v if res == scs.COMM_SUCCESS else None), (self.pk.getRxPacketError(err) if err else None)
+
+    def r2(self, i, a):
+        v, res, err = self.pk.read2ByteTxRx(self.ph, i, a)
+        return (v if res == scs.COMM_SUCCESS else None), (self.pk.getRxPacketError(err) if err else None)
+
+    def w(self, i, a, v, size=1):
+        f = self.pk.write1ByteTxRx if size == 1 else self.pk.write2ByteTxRx
+        res, err = f(self.ph, i, a, v)
+        if res != scs.COMM_SUCCESS: return self.pk.getTxRxResult(res)
+        if err: return "servo error: " + self.pk.getRxPacketError(err)
+        return None
+
+    def goal_nowait(self, i, pos):
+        self.pk.write2ByteTxOnly(self.ph, i, ADDR_GOAL, pos)
+
+
+class FakeBus:
+    """Demo mode: 4 well-behaved servos."""
+    state = {i: {"pos": 2048 + random.randint(-30, 30), "torque": 0, "temp": 27 + i} for i in JOINTS}
+    def __init__(self, port, baud=BAUD):
+        if port != "COM3": raise BusError(f"Can't open {port}. (demo: use COM3)")
+        self.baud = baud
+    def close(self): pass
+    def ping(self, i): return 777 if (i in (DEMO_IDS if "DEMO_IDS" in globals() else JOINTS) and self.baud == BAUD) else None
+    def r1(self, i, a):
+        if i not in JOINTS: return None, None
+        return ({ADDR_VOLT: 121, ADDR_TEMP: self.state[i]["temp"]}.get(a, 0)), None
+    def r2(self, i, a):
+        if i not in JOINTS: return None, None
+        return ({ADDR_POS: self.state[i]["pos"], ADDR_LOAD: random.randint(0, 40)}.get(a, 0)), None
+    def w(self, i, a, v, size=1):
+        if a == ADDR_TORQUE: self.state[i]["torque"] = v
+        if a == ADDR_GOAL: time.sleep(0.4); self.state[i]["pos"] = v + random.randint(-4, 4)
+        return None
+    def goal_nowait(self, i, pos): self.state[i]["pos"] = pos
+    def drift(self):   # demo: someone moving the arm by hand
+        for i in JOINTS:
+            if not self.state[i]["torque"]: self.state[i]["pos"] = max(1500, min(2600, self.state[i]["pos"] + random.randint(-25, 25)))
+
+
+def open_bus(port, baud=BAUD):
+    return (FakeBus if DEMO else Bus)(port, baud)
+
+
+# ---------------------------------------------------------------- actions
+def act_ports(_):
+    if DEMO:
+        return {"ports": [{"device": "COM3", "desc": "USB-SERIAL CH343 (COM3) [demo]", "adapter": True}]}
+    out = []
+    for p in list_ports.comports():
+        d = f"{p.description or ''} {p.hwid or ''}"
+        out.append({"device": p.device, "desc": p.description or p.device,
+                    "adapter": any(k in d.upper() for k in ("CH343", "CH340", "CH341", "1A86"))})
+    return {"ports": out}
+
+
+def act_scan(q):
+    b = open_bus(q["port"])
+    try:
+        found = {}
+        for i in range(1, 21):
+            m = b.ping(i)
+            if m is not None:
+                pos, _ = b.r2(i, ADDR_POS)
+                found[i] = {"model": m, "pos": pos}
+        return {"found": found}
+    finally:
+        b.close()
+
+
+def act_widescan(q):
+    hits = []
+    for baud in (1_000_000, 500_000, 250_000, 115_200):
+        b = open_bus(q["port"], baud)
+        try:
+            for i in range(0, 254):
+                if b.ping(i) is not None: hits.append({"baud": baud, "id": i})
+        finally:
+            b.close()
+    return {"hits": hits}
+
+
+def act_status(q):
+    b = open_bus(q["port"])
+    try:
+        rows = {}
+        for i in JOINTS:
+            pos, e1 = b.r2(i, ADDR_POS)
+            if pos is None: rows[i] = None; continue
+            v, _ = b.r1(i, ADDR_VOLT); t, _ = b.r1(i, ADDR_TEMP); l, _ = b.r2(i, ADDR_LOAD)
+            rows[i] = {"pos": pos, "volt": (v or 0) / 10, "temp": t or 0, "load": l or 0, "err": e1}
+        return {"rows": rows}
+    finally:
+        b.close()
+
+
+def act_torque(q):
+    b = open_bus(q["port"])
+    try:
+        errs = [f"J{i}: {e}" for i in JOINTS if (e := b.w(i, ADDR_TORQUE, 1 if q.get("on") else 0))]
+        return {"errors": errs}
+    finally:
+        b.close()
+
+
+def act_limit(q):
+    b = open_bus(q["port"])
+    try:
+        errs = [f"J{i}: {e}" for i in JOINTS if (e := b.w(i, ADDR_TORQUE_LIMIT, 400, 2))]
+        return {"errors": errs}
+    finally:
+        b.close()
+
+
+def act_setid(q):
+    """Change one servo's ID. Refuses unless exactly ONE servo answers on the bus."""
+    old, new = int(q["old"]), int(q["new"])
+    if not 1 <= new <= 20: raise BusError("New ID must be 1-20.")
+    b = open_bus(q["port"])
+    try:
+        found = [i for i in range(0, 21) if b.ping(i) is not None]
+        if found != [old]:
+            raise BusError(f"Plug in exactly ONE servo (found {found or 'none'}). Unplug the others and scan again.")
+        if old == new: return {"ok": True, "id": new, "note": "already that ID"}
+        for a, v in ((ADDR_LOCK, 0), (ADDR_ID, new)):
+            e = b.w(old, a, v)
+            if e: raise BusError(e)
+        time.sleep(0.05); b.w(new, ADDR_LOCK, 1)
+        ok = b.ping(new) is not None
+        return {"ok": ok, "id": new}
+    finally:
+        b.close()
+
+
+def act_hold(q):
+    """Lock every joint that answers at the position it's in now (40% torque, no movement)."""
+    b = open_bus(q["port"])
+    try:
+        held, errs = {}, []
+        for i in JOINTS:
+            pos, _ = b.r2(i, ADDR_POS)
+            if pos is None: continue
+            for a, v, sz in ((ADDR_TORQUE_LIMIT, 400, 2), (ADDR_ACC, SLOW_ACC, 1), (ADDR_SPEED, SLOW_SPEED, 2), (ADDR_GOAL, pos, 2), (ADDR_TORQUE, 1, 1)):
+                e = b.w(i, a, v, sz)
+                if e: errs.append(f"J{i}: {e}")
+            held[i] = pos
+        return {"held": held, "errors": errs}
+    finally:
+        b.close()
+
+
+def act_move(q):
+    i, pos = int(q["id"]), int(q["pos"])
+    if i not in JOINTS or pos not in ALLOWED_POS:
+        raise BusError("Only J1-J4 and positions 1900 / 2048 / 2200 are allowed here.")
+    b = open_bus(q["port"])
+    try:
+        errs = []
+        for a, v, s in ((ADDR_TORQUE_LIMIT, 400, 2), (ADDR_TORQUE, 1, 1), (ADDR_ACC, SLOW_ACC, 1), (ADDR_SPEED, SLOW_SPEED, 2), (ADDR_GOAL, pos, 2)):
+            e = b.w(i, a, v, s)
+            if e: errs.append(e)
+        t0, got = time.time(), None
+        while time.time() - t0 < 8:
+            got, _ = b.r2(i, ADDR_POS)
+            if got is not None and abs(got - pos) <= 15: break
+            time.sleep(0.05)
+        reached = got is not None and abs(got - pos) <= 15
+        return {"target": pos, "pos": got, "reached": reached, "errors": errs}
+    finally:
+        b.close()
+
+
+# ---------------------------------------------------------------- background jobs: sweep / record / play
+HERE = os.path.dirname(os.path.abspath(__file__))
+CAL_PATH = os.path.join(HERE, "desk_arm_calibration.json")
+REC_DIR = os.path.join(HERE, "recordings")
+W = {"thread": None, "stop": threading.Event(), "mode": None, "t0": 0, "pos": {}, "lo": {}, "hi": {}, "wrap": {},
+     "over": {}, "side": {}, "last": {}, "pushed": {}, "release": {}, "lim": {},
+     "rows": [], "msg": "", "error": None, "done": False}
+
+
+def busy():
+    return W["thread"] is not None and W["thread"].is_alive()
+
+
+def load_limits():
+    try:
+        with open(CAL_PATH) as f:
+            return {int(k): (v["min"], v["max"]) for k, v in json.load(f).get("joints", {}).items()}
+    except Exception:
+        return {}
+
+
+def stop_worker(timeout=3):
+    if busy():
+        W["stop"].set(); W["thread"].join(timeout)
+
+
+def start_worker(mode, port, target, **kw):
+    if busy(): raise BusError(f"Busy with {W['mode']}. Press Stop first.")
+    b = open_bus(port)
+    W.update(mode=mode, t0=time.time(), pos={}, lo={}, hi={}, wrap={}, rows=[], msg="", error=None, done=False)
+    W["stop"].clear()
+    def run():
+        try:
+            target(b, **kw)
+        except Exception as e:
+            W["error"] = f"{type(e).__name__}: {e}"
+        finally:
+            if W["stop"].is_set() or W["error"]:
+                for i in JOINTS:
+                    try: b.w(i, ADDR_TORQUE, 0)
+                    except Exception: pass
+            b.close(); W["done"] = True
+    W["thread"] = threading.Thread(target=run, daemon=True); W["thread"].start()
+
+
+def _read_all(b):
+    out = {}
+    for i in JOINTS:
+        p, _ = b.r2(i, ADDR_POS)
+        if p is not None: out[i] = p
+    return out
+
+
+def _watch(b, record=False, max_s=120, feel=False):
+    lim = load_limits() if record else {}
+    W.update(over={}, side={}, last={}, pushed={}, release={}, lim={i: list(v) for i, v in lim.items()})
+    errs = []
+    for i in JOINTS:
+        e = b.w(i, ADDR_TORQUE, 0)
+        t, _ = b.r1(i, ADDR_TORQUE)
+        if e or t: errs.append(f"J{i}: torque did not turn off ({e or 'still on'})")
+    W["msg"] = "; ".join(errs)
+    while not W["stop"].is_set() and time.time() - W["t0"] < max_s:
+        if DEMO: b.drift()
+        prev = W["pos"]; pos = _read_all(b); W["pos"] = pos
+        for i, p in pos.items():
+            if i in prev and abs(p - prev[i]) > 2048 and not W["wrap"].get(i):
+                W["wrap"][i] = True     # crossed the 0/4095 point: the servo can't follow that, it would swing the long way round
+                if W["mode"] == "sweep": W["msg"] = f"J{i} crossed the 0 / 4095 point. Turn it back: the servo can't go past there"
+            W["lo"][i] = min(W["lo"].get(i, 4095), p); W["hi"][i] = max(W["hi"].get(i, 0), p)
+        if record:
+            now = time.time()
+            for i, p in pos.items():
+                lo, hi = lim.get(i, (0, 4095))
+                inside = lo <= p <= hi and not (i in prev and abs(p - prev[i]) > 2048)
+                if inside and not W["over"].get(i):
+                    W["last"][i] = p
+                elif inside and W["over"].get(i):
+                    # back in range only if it came back near the edge it left by (not via the 0/4095 wrap)
+                    if abs(p - W["side"][i]) < 400: W["over"][i] = False; W["last"][i] = p
+                else:
+                    if not W["over"].get(i):
+                        W["over"][i] = True
+                        W["side"][i] = lo if abs(W["last"].get(i, p) - lo) < abs(W["last"].get(i, p) - hi) else hi
+                    W["last"][i] = W["side"][i]       # the saved file stays on the edge while you're past it
+                    if feel and now - W["pushed"].get(i, 0) > 0.6:
+                        # push back gently: 20% torque towards the edge for 0.35 s, then let go again
+                        b.w(i, ADDR_TORQUE_LIMIT, 200, 2); b.w(i, ADDR_ACC, 30); b.w(i, ADDR_SPEED, 800, 2)
+                        b.w(i, ADDR_GOAL, W["side"][i], 2); b.w(i, ADDR_TORQUE, 1)
+                        W["pushed"][i] = now; W["release"][i] = now + 0.35
+                if W["release"].get(i) and now > W["release"][i]:
+                    b.w(i, ADDR_TORQUE, 0); W["release"][i] = 0
+            if all(i in W["last"] for i in JOINTS):
+                W["rows"].append([round(now - W["t0"], 3)] + [W["last"][i] for i in JOINTS])
+        time.sleep(0.05)
+    for i in JOINTS:
+        if W["release"].get(i): b.w(i, ADDR_TORQUE, 0)
+    W["stop"].clear()          # a normal stop: torque stays off, nothing else to undo
+
+
+def _play(b, rows, limit_pct):
+    lim = load_limits()
+    clamp = lambda i, p: max(lim.get(i, (0, 4095))[0], min(lim.get(i, (0, 4095))[1], int(p)))
+    for i in JOINTS:
+        b.w(i, ADDR_TORQUE_LIMIT, limit_pct * 10, 2); b.w(i, ADDR_TORQUE, 1)
+        b.w(i, ADDR_ACC, SLOW_ACC); b.w(i, ADDR_SPEED, SLOW_SPEED, 2)
+    W["msg"] = "Moving slowly to the first pose…"
+    first = {i: clamp(i, p) for i, p in zip(JOINTS, rows[0][1:])}
+    for i, p in first.items(): b.w(i, ADDR_GOAL, p, 2)
+    t = time.time()
+    while time.time() - t < 8:
+        if W["stop"].is_set(): return
+        pos = _read_all(b); W["pos"] = pos
+        if all(i in pos and abs(pos[i] - first[i]) <= 25 for i in JOINTS): break
+        time.sleep(0.05)
+    else:
+        W["error"] = "Couldn't reach the first pose in 8 s (blocked, or torque limit too low). Torque turned off."
+        W["stop"].set(); return
+    for i in JOINTS: b.w(i, ADDR_ACC, 0); b.w(i, ADDR_SPEED, 0, 2)
+    W["msg"] = "Playing…"; t0 = time.time()
+    for k, r in enumerate(rows):
+        while time.time() - t0 < r[0] - rows[0][0]:
+            if W["stop"].is_set(): return
+            time.sleep(0.003)
+        for i, p in zip(JOINTS, r[1:]): b.goal_nowait(i, clamp(i, p))
+        if k % 4 == 0: W["pos"] = dict(zip(JOINTS, r[1:]))
+    W["msg"] = "Done. Torque stays on, holding the last pose. Press Torque OFF to relax."
+
+
+def act_sweep_start(q):
+    start_worker("sweep", q["port"], _watch, record=False, max_s=180); return {"ok": True}
+
+
+def act_record_start(q):
+    start_worker("record", q["port"], _watch, record=True, max_s=int(q.get("max_s", 60)), feel=bool(q.get("feel")))
+    lim = load_limits()
+    wide = [i for i in JOINTS if i in lim and lim[i][1] - lim[i][0] > 3000]
+    return {"ok": True, "nolimit": [i for i in JOINTS if i not in lim], "wide": wide}
+
+
+def act_job_stop(q):
+    mode = W["mode"]
+    if busy():
+        if mode == "play": W["stop"].set()
+        else: W["stop"].set()
+        W["thread"].join(3)
+    out = {"mode": mode}
+    if mode == "sweep" and q.get("save"):
+        margin, saved, skipped = 50, {}, []
+        for i in JOINTS:
+            lo, hi = W["lo"].get(i), W["hi"].get(i)
+            if lo is None or hi - lo < 2 * margin + 20 or W["wrap"].get(i): skipped.append(i); continue
+            saved[str(i)] = {"min": lo + margin, "max": hi - margin}
+        old = {}
+        try:
+            with open(CAL_PATH) as f: old = json.load(f)
+        except Exception: pass
+        old.setdefault("joints", {}).update(saved)
+        with open(CAL_PATH, "w") as f: json.dump(old, f, indent=2)
+        out.update(saved=saved, skipped=skipped)
+    if mode == "record" and q.get("name"):
+        name = "".join(c for c in q["name"] if c.isalnum() or c in "-_") or "move"
+        os.makedirs(REC_DIR, exist_ok=True); path = os.path.join(REC_DIR, name + ".csv")
+        import csv
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f); w.writerow(["t"] + [f"J{i}" for i in JOINTS]); w.writerows(W["rows"])
+        out.update(saved=name + ".csv", samples=len(W["rows"]), seconds=W["rows"][-1][0] if W["rows"] else 0,
+                   wrapped=[], trimmed=[i for i in JOINTS if W["side"].get(i) is not None])
+    return out
+
+
+def act_play(q):
+    import csv
+    name = os.path.basename(q["name"]); path = os.path.join(REC_DIR, name)
+    with open(path) as f:
+        rows = [[float(r[0])] + [int(x) for x in r[1:]] for r in list(csv.reader(f))[1:] if r]
+    if not rows: raise BusError("That recording is empty.")
+    for k in range(1, len(rows)):
+        for j, i in enumerate(JOINTS, start=1):
+            if abs(rows[k][j] - rows[k - 1][j]) > 1500:
+                raise BusError(f"J{i} crosses the 0 / 4095 point at {rows[k][0]:.1f} s in this recording. Playing it would swing J{i} "
+                               f"almost a full turn the other way at full speed. Not played: record it again without turning J{i} that far.")
+    pct = 60 if int(q.get("limit", 40)) >= 60 else 40
+    start_worker("play", q["port"], _play, rows=rows, limit_pct=pct)
+    return {"ok": True, "seconds": rows[-1][0] - rows[0][0]}
+
+
+def act_live(q):
+    return {"busy": busy(), "mode": W["mode"], "t": round(time.time() - W["t0"], 1) if W["mode"] else 0,
+            "pos": W["pos"], "lo": W["lo"], "hi": W["hi"], "n": len(W["rows"]), "msg": W["msg"], "error": W["error"],
+            "over": W["over"], "lim": W["lim"]}
+
+
+def act_files(q):
+    recs = sorted(f for f in os.listdir(REC_DIR) if f.endswith(".csv")) if os.path.isdir(REC_DIR) else []
+    lim = load_limits()
+    return {"recordings": recs, "limits": {str(k): v for k, v in lim.items()}}
+
+
+ACTIONS_JOBS = {"sweep_start": act_sweep_start, "record_start": act_record_start, "job_stop": act_job_stop,
+                "play": act_play, "live": act_live, "files": act_files}
+
+
+ACTIONS = {"ports": act_ports, "scan": act_scan, "widescan": act_widescan, "status": act_status,
+           "torque": act_torque, "hold": act_hold, "setid": act_setid, "limit": act_limit, "move": act_move}
+
+
+# ---------------------------------------------------------------- web server
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+
+    def send(self, code, body, ctype="application/json"):
+        data = body.encode() if isinstance(body, str) else body
+        self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"): return self.send(200, PAGE.replace("__DEMO__", "true" if DEMO else "false"), "text/html; charset=utf-8")
+        if self.path == "/model":
+            f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hardware", "viewer", "vb11.html")
+            if os.path.isfile(f):
+                with open(f, "rb") as fh: return self.send(200, fh.read(), "text/html; charset=utf-8")
+        if self.path.startswith("/files/"):
+            from urllib.parse import unquote
+            rel = unquote(self.path[7:]).replace("\\", "/")
+            base = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hardware", "stl"))
+            f = os.path.normpath(os.path.join(base, rel))
+            if f.startswith(base) and os.path.isfile(f) and f.endswith((".stl", ".3mf")):
+                with open(f, "rb") as fh: data = fh.read()
+                self.send_response(200); self.send_header("Content-Type", "model/stl"); self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Disposition", f'attachment; filename="{os.path.basename(f)}"'); self.end_headers(); return self.wfile.write(data)
+        if self.path.startswith("/img/"):
+            name = os.path.basename(self.path[5:])
+            f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_img", name)
+            if name.endswith((".jpg", ".png")) and os.path.isfile(f):
+                with open(f, "rb") as fh: return self.send(200, fh.read(), "image/jpeg" if name.endswith(".jpg") else "image/png")
+        self.send(404, "{}")
+
+    def do_POST(self):
+        name = self.path.rsplit("/", 1)[-1]
+        if name not in ACTIONS and name not in ACTIONS_JOBS: return self.send(404, json.dumps({"error": "unknown action"}))
+        n = int(self.headers.get("Content-Length") or 0)
+        q = json.loads(self.rfile.read(n) or b"{}")
+        try:
+            if name in ACTIONS_JOBS:
+                out = ACTIONS_JOBS[name](q)
+                return self.send(200, json.dumps(out))
+            if name == "torque" and not q.get("on"):
+                stop_worker()
+            elif busy() and name not in ("ports",):
+                raise BusError(f"Busy with {W['mode']}. Press Stop first.")
+            with LOCK:
+                out = ACTIONS[name](q)
+            self.send(200, json.dumps(out))
+        except BusError as e:
+            self.send(200, json.dumps({"error": str(e)}))
+        except Exception as e:
+            self.send(200, json.dumps({"error": f"{type(e).__name__}: {e}"}))
+
+
+PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bunny Arm</title>
+<style>
+:root{--bg:#f4f2ee;--card:#fff;--ink:#1d1c1a;--mute:#6f6b64;--line:#e3dfd8;--ok:#1f8a4c;--okbg:#e5f4ea;--warn:#a86a00;--warnbg:#fbf0d9;--bad:#c0392b;--badbg:#fbe6e3;--accent:#1f5fa8;--accentbg:#e6eef8}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{position:sticky;top:0;z-index:5;background:#1d1c1a;color:#fff;padding:10px 18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header h1{font-size:17px;margin:0 12px 0 0;letter-spacing:.2px}header .sp{flex:1}
+select,button{font:inherit}#port{max-width:250px}select{padding:6px 8px;border-radius:7px;border:1px solid #555;background:#2b2a27;color:#fff}
+button{cursor:pointer;border:1px solid var(--line);background:#fff;color:var(--ink);padding:7px 13px;border-radius:8px}
+button:hover{border-color:#bbb}button:disabled{opacity:.45;cursor:default}
+button.pri{background:var(--accent);border-color:var(--accent);color:#fff}button.danger{background:var(--bad);border-color:var(--bad);color:#fff;font-weight:600}
+.pill{font-size:12.5px;padding:3px 10px;border-radius:99px;background:#333;color:#ddd}.pill.ok{background:var(--ok);color:#fff}.pill.bad{background:var(--bad);color:#fff}
+main{max-width:1060px;margin:0 auto;padding:20px;display:grid;grid-template-columns:230px 1fr;gap:20px}
+nav{position:sticky;top:70px;align-self:start}nav ol{list-style:none;margin:0;padding:0}
+nav li{display:flex;gap:10px;align-items:center;padding:9px 10px;border-radius:9px;cursor:pointer;color:var(--mute)}
+nav li.cur{background:var(--card);color:var(--ink);font-weight:600;box-shadow:0 1px 2px #0001}
+nav .dot{width:22px;height:22px;border-radius:50%;border:2px solid var(--line);display:grid;place-items:center;font-size:12px;flex:none;background:#fff}
+nav li.done .dot{background:var(--ok);border-color:var(--ok);color:#fff}nav li.fail .dot{background:var(--bad);border-color:var(--bad);color:#fff}
+section{display:none;background:var(--card);border-radius:14px;padding:22px 24px;box-shadow:0 1px 3px #0001}section.cur{display:block}
+h2{margin:0 0 4px;font-size:20px}.lead{color:var(--mute);margin:0 0 18px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:12px 0}
+.msg{padding:11px 14px;border-radius:10px;margin:12px 0}.msg.ok{background:var(--okbg);color:#14532d}.msg.bad{background:var(--badbg);color:#7a1d12}.msg.warn{background:var(--warnbg);color:#6b4500}.msg.info{background:var(--accentbg);color:#173d6b}
+.chips{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0}
+.chip{border:2px solid var(--line);border-radius:12px;padding:12px;text-align:center}.chip b{display:block;font-size:16px}.chip small{color:var(--mute)}
+.chip.ok{border-color:var(--ok);background:var(--okbg)}.chip.bad{border-color:var(--bad);background:var(--badbg)}
+table{width:100%;border-collapse:collapse;margin:10px 0}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line)}th{font-size:12.5px;color:var(--mute);font-weight:600;text-transform:uppercase;letter-spacing:.4px}
+td.ok{color:var(--ok);font-weight:600}td.bad{color:var(--bad);font-weight:700}td.warn{color:var(--warn);font-weight:600}
+.check{display:flex;gap:12px;align-items:flex-start;padding:12px 0;border-bottom:1px solid var(--line)}.check:last-child{border:0}
+.check input{width:20px;height:20px;margin-top:2px;flex:none}.check b{display:block}.check span{color:var(--mute);font-size:14px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}.seg button{border:0;border-radius:0;border-right:1px solid var(--line);padding:6px 11px}.seg button:last-child{border-right:0}
+.seg button.on{background:var(--ink);color:#fff}.seg button.on.g{background:var(--ok)}.seg button.on.r{background:var(--bad)}.seg button.on.y{background:var(--warn)}
+.joint{border:1px solid var(--line);border-radius:12px;padding:14px;margin:10px 0}.joint h3{margin:0 0 8px;font-size:16px;display:flex;gap:10px;align-items:center}
+.res{font-size:13.5px;color:var(--mute)}.spin{display:inline-block;width:14px;height:14px;border:2px solid #bbb;border-top-color:var(--accent);border-radius:50%;animation:s 0.8s linear infinite;vertical-align:-2px}@keyframes s{to{transform:rotate(360deg)}}
+.nav2{display:flex;justify-content:space-between;margin-top:22px;padding-top:16px;border-top:1px solid var(--line)}
+pre{background:#f6f5f2;border-radius:10px;padding:12px;white-space:pre-wrap;font-size:13px}
+.tabs{display:inline-flex;background:#2b2a27;border-radius:9px;padding:3px}.tabs button{background:transparent;border:0;color:#bbb;padding:6px 14px;border-radius:7px}.tabs button.on{background:#fff;color:#1d1c1a;font-weight:600}
+#buildMode .bimg{width:100%;border-radius:12px;background:#f1efea;margin:4px 0 14px;max-height:420px;object-fit:contain}
+.blist{margin:6px 0;padding:0;list-style:none}.blist li{display:flex;gap:12px;align-items:flex-start;padding:9px 0;border-bottom:1px solid var(--line)}.blist li:last-child{border:0}
+.blist input{width:20px;height:20px;margin-top:1px;flex:none}.blist li.ticked span{color:var(--mute);text-decoration:line-through}
+.hw{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.hw span{font-size:13px;background:#f1efea;border-radius:99px;padding:4px 11px}
+.act{border:2px solid var(--accent);background:var(--accentbg);border-radius:12px;padding:12px 14px;margin:14px 0}.act b{display:block;margin-bottom:6px;color:#173d6b}
+.act .out{font-size:14px;margin-top:6px}.note{background:var(--warnbg);color:#6b4500;border-radius:10px;padding:10px 13px;margin:12px 0}
+.prog{height:6px;background:var(--line);border-radius:9px;margin:10px 0 14px;overflow:hidden}.prog i{display:block;height:100%;background:var(--ok)}
+#moveMode{display:block;max-width:900px}#moveMode section{display:block;margin-bottom:18px}
+.bar{position:relative;height:18px;background:#f1efea;border-radius:6px;overflow:hidden}.bar .rng{position:absolute;top:0;bottom:0;background:#bfe3cc}.bar .now{position:absolute;top:-2px;bottom:-2px;width:3px;background:var(--ink)}.bar .sv{position:absolute;top:0;bottom:0;border-left:2px dashed var(--ok);border-right:2px dashed var(--ok)}
+input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:8px}
+.big{font-size:22px;font-weight:700}
+@media(max-width:760px){main{grid-template-columns:1fr}nav{position:static}.chips{grid-template-columns:repeat(2,1fr)}}
+</style></head><body>
+<header>
+  <h1>🐰 Bunny Arm</h1><span class="tabs"><button data-mode="build" class="on">Build</button><button data-mode="check">Check</button><button data-mode="move">Move</button></span>
+  <label>Port <select id="port"></select></label><button id="refreshPorts" style="background:#2b2a27;color:#fff;border-color:#555">↻</button>
+  <span id="conn" class="pill">not checked</span>
+  <a href="/model" target="_blank" style="color:#fff;text-decoration:none;border:1px solid #555;border-radius:8px;padding:6px 12px">3D model ↗</a><span class="sp"></span>
+  <button id="lockAll" title="Locks every joint where it is now (40% torque)" style="background:#2b2a27;color:#fff;border-color:#555">🔒 Lock all</button><button class="danger" id="estop" title="Turns torque off on J1-J4">■ Torque OFF</button>
+</header>
+<main id="buildMode">
+<nav><div class="res" id="bprogTxt"></div><div class="prog"><i id="bprog"></i></div><ol id="bsteps"></ol></nav>
+<div><section class="cur" id="bcard"></section></div>
+</main>
+<main id="moveMode" style="display:none">
+<section>
+  <h2>Safe range</h2>
+  <p class="lead">Teach the arm how far each joint may go. Torque goes off; you move each joint by hand to both of its safe ends. Saved ranges keep every move and playback inside them (50 steps in from each end).</p>
+  <div class="row"><button class="pri" id="swStart">Start (torque off)</button><button id="swSave" disabled>Save safe range</button><button id="swCancel" disabled>Cancel</button><span id="swInfo" class="res"></span></div>
+  <table><thead><tr><th>Joint</th><th style="width:45%">Travel seen (0 … 4095)</th><th>Now</th><th>Min</th><th>Max</th><th>Saved</th></tr></thead><tbody id="swRows"></tbody></table>
+  <div id="swMsg"></div>
+</section>
+<section>
+  <h2>Record a move</h2>
+  <p class="lead">Torque goes off. Pose the arm by hand while it records (20 per second, up to 60 s). Move slowly: playback copies your speed exactly.</p>
+  <div class="row"><label><input type="checkbox" id="recFeel" checked> Feel the limits (the motor gives a gentle push back at the edge)</label></div>
+  <table><thead><tr><th>Joint</th><th style="width:50%">Safe range</th><th>Now</th><th>Status</th></tr></thead><tbody id="recRows"></tbody></table>
+  <div class="row"><label>Name <input type="text" id="recName" value="wave1" size="14"></label><button class="pri" id="recStart">● Start recording</button><button id="recStop" disabled>■ Stop &amp; save</button><span class="big" id="recT"></span></div>
+  <div id="recMsg"></div>
+</section>
+<section>
+  <h2>Play back</h2>
+  <p class="lead">The arm first moves slowly to the starting pose, then plays the recording. Keep hands clear. Stop or ■ Torque OFF stops it at once.</p>
+  <div class="row"><select id="playSel" style="background:#fff;color:#1d1c1a;border-color:var(--line)"></select>
+    <label>Strength <select id="playLim" style="background:#fff;color:#1d1c1a;border-color:var(--line)"><option value="40">40% (safe)</option><option value="60">60% (if J2 can't lift)</option></select></label>
+    <button class="pri" id="playGo">▶ Play</button><button class="danger" id="playStop">■ Stop</button><button id="filesRefresh">↻</button></div>
+  <div id="playMsg"></div>
+</section>
+</main>
+<main id="checkMode" style="display:none">
+<nav><ol id="steps"></ol></nav>
+<div>
+
+<section data-step="0">
+  <h2>1. Connect the adapter</h2>
+  <p class="lead">Find the servo adapter on the laptop. Nothing moves in this step.</p>
+  <div class="check"><input type="checkbox" data-k="close_other"><div><b>Close other programs using the port</b><span>Codex runs, the Arduino IDE and the Feetech tool. Only one program can use the COM port at a time.</span></div></div>
+  <div class="check"><input type="checkbox" data-k="usb"><div><b>USB cable from the adapter to the laptop</b><span>The adapter shows up as CH343 (or CH340 / USB-SERIAL).</span></div></div>
+  <div class="row"><button class="pri" id="findPort">Find adapter</button></div>
+  <div id="portMsg"></div>
+  <div class="nav2"><span></span><button class="pri" data-next>Next: find servos →</button></div>
+</section>
+
+<section data-step="1">
+  <h2>2. Find the servos</h2>
+  <p class="lead">Ask IDs 1–20 to answer. Nothing moves in this step.</p>
+  <div class="row"><button class="pri" id="scan">Scan the bus</button><span id="scanBusy"></span></div>
+  <div class="chips" id="chips"></div>
+  <div id="scanMsg"></div>
+  <div id="trouble" style="display:none">
+    <h3 style="margin:18px 0 4px">Work down this list. Re-scan after each one.</h3>
+    <div class="check"><input type="checkbox" data-k="t_light"><div><b>Power light on the adapter</b><span>With 12 V plugged in, is a light on? No light = no power reaching the board: plug, supply or jack.</span></div></div>
+    <div class="check"><input type="checkbox" data-k="t_jump"><div><b>Both jumper caps on B</b><span>On A the adapter talks to its pin header instead of USB, and nothing answers.</span></div></div>
+    <div class="check"><input type="checkbox" data-k="t_cable"><div><b>Reseat the adapter → J1 cable</b><span>Unplug 12 V. Pull both plugs out and push them back until they click. Plug 12 V back in.</span></div></div>
+    <div class="check"><input type="checkbox" data-k="t_plug"><div><b>Wiggle the barrel plug while scanning</b><span>If servos appear for a moment, the plug's centre pin is the wrong size for the jack.</span></div></div>
+    <div class="check"><input type="checkbox" data-k="t_supply"><div><b>Try the old 12 V 2 A supply</b><span>If that works, the new supply's plug is the problem, not the arm.</span></div></div>
+    <div class="check"><input type="checkbox" data-k="t_port"><div><b>Use a different servo socket on the adapter</b><span>Move the J1 cable to another socket.</span></div></div>
+    <div class="check"><input type="checkbox" data-k="t_one"><div><b>One servo alone</b><span>Unplug the chain. Plug a single servo straight into the adapter and scan. Then each of the 4 in turn. One answers alone but not in the chain = a bad cable or servo further along.</span></div></div>
+    <div class="row"><button class="pri" id="rescan">Re-scan</button><button id="wide">Deep scan (all IDs, 4 baud rates, ~30 s)</button><span id="wideBusy"></span></div>
+    <div id="wideMsg"></div>
+  </div>
+  <div class="nav2"><button data-prev>← Back</button><button class="pri" data-next>Next: readings →</button></div>
+</section>
+
+<section data-step="2">
+  <h2>3. Readings</h2>
+  <p class="lead">Voltage, temperature and load from each servo. Nothing moves.</p>
+  <div class="row"><button class="pri" id="read">Read now</button><label><input type="checkbox" id="auto"> Live (every second)</label></div>
+  <table><thead><tr><th>Joint</th><th>Position</th><th>Volts</th><th>Temp</th><th>Load</th><th>Status</th></tr></thead><tbody id="readings"></tbody></table>
+  <div id="readMsg"></div>
+  <div class="nav2"><button data-prev>← Back</button><button class="pri" data-next>Next: hand check →</button></div>
+</section>
+
+<section data-step="3">
+  <h2>4. Hand check</h2>
+  <p class="lead">Torque off, then turn each joint slowly by hand from end to end. You're feeling for damaged gears.</p>
+  <div class="row"><button class="pri" id="relax">Torque off (arm goes limp)</button><span id="relaxMsg"></span></div>
+  <div id="handRows"></div>
+  <div class="nav2"><button data-prev>← Back</button><button class="pri" data-next>Next: move check →</button></div>
+</section>
+
+<section data-step="4">
+  <h2>5. Move check</h2>
+  <p class="lead">Each joint moves a little each way at 40% torque, then back to centre. Keep hands clear of the joint you're testing.</p>
+  <div class="msg warn">Start with J4 (wrist), then J3, J2, J1. If anything jams or buzzes, press <b>■ Torque OFF</b> at the top.</div>
+  <div id="moveRows"></div>
+  <div class="nav2"><button data-prev>← Back</button><button class="pri" data-next>Next: report →</button></div>
+</section>
+
+<section data-step="5">
+  <h2>6. Report</h2>
+  <p class="lead">What's healthy, what to watch, what to replace with the spare (ID 5).</p>
+  <div class="row"><button class="pri" id="finalRead">Take final reading</button><button id="copy">Copy report</button></div>
+  <table><thead><tr><th>Joint</th><th>Answers</th><th>Volts</th><th>Temp start → end</th><th>Hand</th><th>Moves</th><th>Verdict</th></tr></thead><tbody id="report"></tbody></table>
+  <div id="repMsg"></div>
+  <div class="nav2"><button data-prev>← Back</button><span></span></div>
+</section>
+
+</div></main>
+<script>
+const DEMO = __DEMO__;
+const J=[1,2,3,4], NAME={1:"J1 base",2:"J2 shoulder",3:"J3 elbow",4:"J4 wrist"};
+const STEPS=["Connect","Find servos","Readings","Hand check","Move check","Report"];
+const S={step:0,found:null,first:null,last:null,hand:{},moves:{},smooth:{},stepState:{}};
+const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+function save(){try{localStorage.setItem("armdoctor",JSON.stringify({checks:Object.fromEntries($$("[data-k]").map(c=>[c.dataset.k,c.checked])),port:$("#port").value}))}catch(e){}}
+function load(){try{const d=JSON.parse(localStorage.getItem("armdoctor")||"{}");for(const[k,v]of Object.entries(d.checks||{})){const c=$(`[data-k="${k}"]`);if(c)c.checked=v}return d}catch(e){return{}}}
+async function api(name,body={}){const r=await fetch("/api/"+name,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({port:$("#port").value,...body})});return r.json()}
+const msg=(el,kind,html)=>{$(el).innerHTML=html?`<div class="msg ${kind}">${html}</div>`:""};
+function conn(kind,text){const p=$("#conn");p.className="pill "+(kind||"");p.textContent=text}
+function mark(i,st){S.stepState[i]=st;drawNav()}
+function drawNav(){$("#steps").innerHTML=STEPS.map((s,i)=>`<li class="${i==S.step?"cur":""} ${S.stepState[i]||""}" data-go="${i}"><span class="dot">${S.stepState[i]=="done"?"✓":S.stepState[i]=="fail"?"!":i+1}</span>${s}</li>`).join("");$$("[data-go]").forEach(li=>li.onclick=()=>go(+li.dataset.go))}
+function go(i){S.step=Math.max(0,Math.min(5,i));$$("section[data-step]").forEach(s=>s.classList.toggle("cur",+s.dataset.step==S.step));drawNav();if(S.step==5)drawReport();window.scrollTo(0,0)}
+$$("[data-next]").forEach(b=>b.onclick=()=>go(S.step+1));$$("[data-prev]").forEach(b=>b.onclick=()=>go(S.step-1));
+$$("[data-k]").forEach(c=>c.onchange=save);
+
+async function ports(auto){
+  const d=await api("ports"), sel=$("#port"), keep=load().port;
+  sel.innerHTML=d.ports.map(p=>`<option value="${p.device}">${p.device} — ${p.desc}</option>`).join("")||"<option value=''>no ports</option>";
+  const ad=d.ports.find(p=>p.adapter); if(keep&&d.ports.some(p=>p.device==keep))sel.value=keep; if(ad)sel.value=ad.device;
+  if(!d.ports.length){conn("bad","no ports");msg("#portMsg","bad","Windows doesn't see any COM port. Check the USB cable, try another USB port, or another cable (some are charge-only).");mark(0,"fail");return}
+  if(ad){conn("ok",ad.device+" · adapter");msg("#portMsg","ok",`Found the servo adapter on <b>${ad.device}</b> (${ad.desc}).`);mark(0,"done")}
+  else{conn("",sel.value);msg("#portMsg","warn","Ports found, but none looks like the CH343 adapter. Pick the right one in the Port menu at the top, or check the adapter's USB cable.")}
+  save();
+}
+$("#findPort").onclick=()=>ports(); $("#refreshPorts").onclick=()=>ports(); $("#port").onchange=()=>{conn("",$("#port").value);save()};
+
+async function scan(){
+  $("#scanBusy").innerHTML='<span class="spin"></span> scanning…';
+  const d=await api("scan"); $("#scanBusy").innerHTML="";
+  if(d.error){$("#chips").innerHTML="";S.found=null;msg("#scanMsg","bad",d.error);$("#trouble").style.display="block";mark(1,"fail");return}
+  S.found=d.found;
+  $("#chips").innerHTML=J.map(i=>{const f=d.found[i];return `<div class="chip ${f?"ok":"bad"}"><b>${NAME[i]}</b><small>${f?"answers · pos "+f.pos:"no answer"}</small></div>`}).join("");
+  const got=J.filter(i=>d.found[i]), extra=Object.keys(d.found).map(Number).filter(i=>!J.includes(i));
+  let h="";
+  if(got.length==4){h="All 4 servos answer. The bus is fine.";msg("#scanMsg","ok",h+(extra.length?` (Also found ID ${extra.join(", ")}.)`:""));$("#trouble").style.display="none";mark(1,"done");conn("ok",$("#port").value+" · 4 servos");return}
+  $("#trouble").style.display="block";mark(1,"fail");
+  if(!got.length){msg("#scanMsg","bad","<b>No servo answers.</b> The laptop reaches the adapter, but nothing on the bus replies. That's power or the first cable, almost never all 4 servos at once. Work down the list below."+(extra.length?`<br>Note: found unexpected ID(s) ${extra.join(", ")}.`:""));return}
+  const miss=J.filter(i=>!d.found[i]), firstMiss=miss[0];
+  msg("#scanMsg","warn",`<b>${got.length} of 4 answer.</b> Missing: ${miss.map(i=>NAME[i]).join(", ")}. On a chain, the break is usually in the cable <b>just before ${NAME[firstMiss]}</b> (from ${NAME[firstMiss-1]||"the adapter"}). Reseat or swap that cable first.`);
+}
+$("#scan").onclick=scan; $("#rescan").onclick=scan;
+$("#wide").onclick=async()=>{$("#wideBusy").innerHTML='<span class="spin"></span> deep scan, about 30 s…';const d=await api("widescan");$("#wideBusy").innerHTML="";
+  if(d.error)return msg("#wideMsg","bad",d.error);
+  if(!d.hits.length)return msg("#wideMsg","bad","Nothing answers at any ID or speed. That rules out IDs and settings: it's hardware (power, jack, jumpers, cable, or a shorted servo). Try “One servo alone”.");
+  msg("#wideMsg","warn","Found: "+d.hits.map(h=>`ID ${h.id} @ ${h.baud} baud`).join(", ")+". Anything not at 1000000 baud or not ID 1–4 has wrong settings. Tell Claude what this shows.")};
+
+function rowStatus(r){if(!r)return["bad","no answer"];if(r.err)return["bad",r.err];if(r.volt<11)return["bad","low voltage"];if(r.temp>45)return["bad","hot"];if(r.temp>40)return["warn","warm"];return["ok","OK"]}
+async function read(into){const d=await api("status");if(d.error){msg("#readMsg","bad",d.error);return null}
+  $("#readings").innerHTML=J.map(i=>{const r=d.rows[i],[k,t]=rowStatus(r);return `<tr><td>${NAME[i]}</td><td>${r?r.pos:"–"}</td><td class="${r&&r.volt<11?"bad":""}">${r?r.volt.toFixed(1)+" V":"–"}</td><td class="${r&&r.temp>45?"bad":r&&r.temp>40?"warn":""}">${r?r.temp+" °C":"–"}</td><td>${r?r.load:"–"}</td><td class="${k}">${t}</td></tr>`}).join("");
+  const bad=J.filter(i=>rowStatus(d.rows[i])[0]=="bad");msg("#readMsg",bad.length?"bad":"ok",bad.length?"Problem on "+bad.map(i=>NAME[i]).join(", ")+". Fix that before moving anything.":"All readings normal.");
+  mark(2,bad.length?"fail":"done"); if(into)S[into]=d.rows; if(!S.first)S.first=d.rows; return d.rows}
+$("#read").onclick=()=>read(); let timer=null; $("#auto").onchange=e=>{clearInterval(timer);if(e.target.checked)timer=setInterval(()=>read(),1000)};
+
+function seg(id,opts,cur,cb){return `<span class="seg" id="${id}">${opts.map(([v,l,c])=>`<button data-v="${v}" class="${cur==v?"on "+c:""}">${l}</button>`).join("")}</span>`}
+function drawHand(){$("#handRows").innerHTML=J.map(i=>`<div class="joint"><h3>${NAME[i]}</h3>${seg("h"+i,[["smooth","Smooth","g"],["notchy","Notchy","y"],["grinding","Grinding","r"],["clicking","Clicking","r"]],S.hand[i])}</div>`).join("");
+  J.forEach(i=>$$(`#h${i} button`).forEach(b=>b.onclick=()=>{S.hand[i]=b.dataset.v;drawHand();if(J.every(j=>S.hand[j]))mark(3,J.some(j=>["grinding","clicking"].includes(S.hand[j]))?"fail":"done")}))}
+$("#relax").onclick=async()=>{const d=await api("torque",{on:false});$("#relaxMsg").textContent=d.error||(d.errors.length?d.errors.join("; "):"Torque is off. Move each joint by hand.")};
+$("#lockAll").onclick=async()=>{const d=await api("hold");const n=d.held?Object.keys(d.held).length:0;conn(d.error||!n?"bad":"ok",d.error?"lock FAILED":n?`🔒 ${n} joint${n>1?"s":""} locked`:"nothing to lock")};
+$("#estop").onclick=async()=>{const d=await api("torque",{on:false});conn(d.error?"bad":"ok",d.error?"torque off FAILED":"torque OFF")};
+
+function drawMoves(){$("#moveRows").innerHTML=[4,3,2,1].map(i=>{const m=S.moves[i]||{};const f=p=>m[p]?`${m[p].reached?"✓":"✗"} ${m[p].pos??"–"}${m[p].errors&&m[p].errors.length?" ("+m[p].errors.join("; ")+")":""}`:"–";
+  return `<div class="joint"><h3>${NAME[i]}</h3><div class="row"><button data-mv="${i}:1900">← 1900</button><button data-mv="${i}:2200">2200 →</button><button class="pri" data-mv="${i}:2048">Centre 2048</button><span class="res" id="mvb${i}"></span></div>
+  <div class="res">1900: ${f(1900)} · 2200: ${f(2200)} · centre: ${f(2048)}</div>
+  <div class="row">Moved smoothly, no noise? ${seg("s"+i,[["yes","Yes","g"],["no","No","r"]],S.smooth[i])}</div></div>`}).join("");
+  $$("[data-mv]").forEach(b=>b.onclick=async()=>{const[i,p]=b.dataset.mv.split(":").map(Number);$("#mvb"+i).innerHTML='<span class="spin"></span> moving, hands clear…';
+    const d=await api("move",{id:i,pos:p});if(d.error){$("#mvb"+i).textContent=d.error;return}S.moves[i]=S.moves[i]||{};S.moves[i][p]=d;drawMoves();checkMoves()});
+  J.forEach(i=>$$(`#s${i} button`).forEach(b=>b.onclick=()=>{S.smooth[i]=b.dataset.v;drawMoves();checkMoves()}))}
+// move result per joint: "ok" | "missed" (didn't reach a target) | "error" (servo error) | "noisy" (you said no) | "unfinished"
+function moveState(i){const m=S.moves[i]||{},ps=[1900,2200,2048];
+  if(ps.some(p=>m[p]&&(m[p].errors||[]).length))return"error";
+  if(S.smooth[i]=="no")return"noisy";
+  if(!ps.every(p=>m[p])||!S.smooth[i])return"unfinished";
+  if(!ps.every(p=>m[p].reached))return"missed";
+  return"ok"}
+function moveText(i){const m=S.moves[i]||{},st=moveState(i);
+  const det=[1900,2200,2048].map(p=>m[p]?`${p==2048?"c":p}:${m[p].reached?"✓":"✗"+(m[p].pos??"?")}`:`${p==2048?"c":p}:–`).join(" ");
+  return {ok:"ok",missed:"missed target",error:"servo error",noisy:"noisy",unfinished:"not finished"}[st]+" ("+det+")"}
+function moveOk(i){return moveState(i)=="ok"}
+function checkMoves(){if(J.every(i=>moveState(i)!="unfinished"))mark(4,J.every(moveOk)?"done":"fail")}
+
+function verdict(i){const a=S.found?!!S.found[i]:null,r=(S.last||S.first||{})[i],h=S.hand[i],ms=moveState(i);
+  if(a===false)return["bad","REPLACE: doesn't answer"];
+  if(r&&rowStatus(r)[0]=="bad")return["bad","CHECK: "+rowStatus(r)[1]];
+  if(["grinding","clicking"].includes(h))return["bad","REPLACE: "+h];
+  if(ms=="error")return["bad","REPLACE: servo error"];
+  if(ms=="noisy")return["warn","WATCH: noisy move"];
+  if(ms=="missed")return["warn","WATCH: missed a target"];
+  if(h=="notchy")return["warn","WATCH: notchy"];
+  if(!h||ms=="unfinished")return["","not finished"];
+  return["ok","OK"]}
+function drawReport(){const f=S.first||{},l=S.last||{};
+  $("#report").innerHTML=J.map(i=>{const[k,v]=verdict(i),r=l[i]||f[i];return `<tr><td>${NAME[i]}</td><td>${S.found?(S.found[i]?"yes":"no"):"–"}</td><td>${r?r.volt.toFixed(1)+" V":"–"}</td><td>${f[i]?f[i].temp:"–"} → ${l[i]?l[i].temp:"–"} °C</td><td>${S.hand[i]||"–"}</td><td>${moveText(i)}</td><td class="${k}">${v}</td></tr>`}).join("");
+  const hot=J.filter(i=>f[i]&&l[i]&&l[i].temp-f[i].temp>10);msg("#repMsg",hot.length?"warn":"info",hot.length?"Warning: "+hot.map(i=>NAME[i]).join(", ")+" got more than 10 °C hotter.":"REPLACE = swap in the spare servo (set it to that ID with only it plugged in). WATCH = fine for now, check again after assembly.");
+  if(J.every(i=>verdict(i)[1]=="OK"))mark(5,"done")}
+$("#finalRead").onclick=async()=>{await read("last");drawReport()};
+$("#copy").onclick=()=>{const t=["Arm Doctor report "+new Date().toLocaleString()].concat($$("#report tr").map(tr=>[...tr.children].map(td=>td.textContent).join(" | "))).join("\n");navigator.clipboard.writeText(t).then(()=>msg("#repMsg","ok","Copied. Paste it to Claude."))};
+
+
+// ================= BUILD MODE =================
+const B=[
+ {k:"start",t:"Start here",img:null,html:"intro"},
+ {k:"ids",t:"Servo IDs (new servos only)",img:null,html:"ids",
+  li:["Plug in ONLY ONE servo (12 V on, USB in)","Scan → it shows that servo's ID (new ones are all 1)","Pick the joint it will be and press Set ID","Write the ID on the servo case with a marker","Repeat for the next servo. J1 = 1, J2 = 2, J3 = 3, J4 = 4, spare = 5"],
+  note:"Our servos are already set. You only need this for new or replacement servos (e.g. the spare taking over a joint)."},
+ {k:"print",t:"Print & parts ready",img:null,html:"prints",
+  li:["Base (black) printed","Lid, platter + yoke, hub printed","J1 cover, J2 cover, shims (0.4 / 0.6 / 0.8 / 1.0) printed","Arm plates A + B, forearm halves, wrist bracket, LM2596 cover printed","Adapter clamp kit (2 blocks + 2 tabs) printed (Plate F)","Heat-set inserts: 8 for the arm + 2 for the clamp blocks","Screws: M3×12 (about 25), M3×6 and M2×6 from the servo bags"],
+  hw:["soldering iron ~220 °C","thin screwdriver","superglue or epoxy"]},
+ {k:"bus",t:"Bus check",img:null,
+  li:["Adapter USB-C into the laptop","Jumper caps on B","12 V into the adapter jack (centre +)","Every splice marked and taped (the J2 → J3 splice must not be flipped)"],
+  act:[{a:"scan",label:"Scan the bus"}],
+  act2:[{a:"hold",label:"🔒 Lock all joints"}],
+  note:"Joints stay locked (40% torque) while you build, so nothing flops. To move a joint by hand, press ■ Torque OFF at the top, then 🔒 Lock all again. If no servo answers: Check → Find servos."},
+ {k:"j1",t:"J1, adapter and J1 cover",img:"step1.jpg",
+  li:["Press 5 heat-set inserts into the tops of the 5 lid posts","Clamp blocks: press 1 M3 insert into the top of each block","Set the adapter in the back pod. Screw each tab loosely onto its block, tab resting on the board edge","Glue each block to the floor where it sits (superglue / epoxy), wait 10–15 min, then tighten both M3×12","Plug both cables into J1. Lay them flat in the floor channels, out through the end-wall opening","Push J1 into its pocket, shaft up","J1 cover on top, 4 × M3×12"],
+  hw:["5× insert (posts)","2× insert (blocks)","2× M3×12 tabs","4× M3×12 J1 cover","adapter → J1 cable 152 mm"],
+  note:"Base v9 (reprinted) has 4 screw posts instead: 4 × M2×6 through the adapter holes, no blocks or glue."},
+ {k:"j1horn",t:"J1 horn (before the lid!)",img:"step2.jpg",
+  act:[{a:"limit",label:"1. Torque limit 40%"},{a:"center",j:1,label:"2. Centre J1 (holds at 2048)"}],
+  li:["Press the toothed horn onto the J1 shaft through the hole in the cover","Hold the horn and tighten its centre screw"],
+  act2:[{a:"check",j:1,label:"3. Check J1 = 2048 ± 15"},{a:"hold",label:"4. 🔒 Lock all joints"}],
+  note:"The horn can't go on once the lid is fitted."},
+ {k:"turntable",t:"Turntable (on the bench)",img:"step3.jpg",
+  li:["Press 3 inserts into the underside of the platter","Press the 6808 bearing into the lid","Lay the 0.6 mm shim on the bearing's inner ring","Set the platter (with its yoke) on top","Push the hub up through the bearing from below, 3 × M3×12 from below","Spin by hand. Drags on the lid → 0.8 or 1.0 shim. Wobbles → try 0.4"],
+  hw:["3× insert","3× M3×12 hub","shims 0.4 / 0.6 / 0.8 / 1.0"]},
+ {k:"lid",t:"Lid onto the base",img:"step4.jpg",
+  act:[{a:"hold",label:"🔒 Lock all joints (J1 holds the horn still while you screw)"}],
+  li:["Feed the J1 → J2 cable, plug first, up through the hub and platter opening","Lower the lid onto the base (only seats one way)","5 lid screws from the top","Turn the platter (not the horn) until its 4 wells line up with the horn","4 horn screws down the wells (thin screwdriver)"],
+  hw:["5× M3×12 lid","4× M3×6 horn (servo bag)"]},
+ {k:"j2",t:"J2 into the yoke",img:"step5.jpg",
+  li:["Plug both cables into J2","Slide J2 into the yoke (snug: sand lightly if needed)","Close the J2 cover. Not flat = a wire is out of its channel"],
+  hw:["4× M3×12 cover","J1 → J2 cable 247 mm"],
+  act:[{a:"scan",label:"Scan: J1 + J2 should answer"}]},
+ {k:"upper",t:"Upper arm",img:"step6.jpg",
+  act:[{a:"limit",label:"1. Torque limit 40%"},{a:"center",j:2,label:"2. Centre J2"}],
+  li:["Hold plate A straight up. Horn on so its 4 holes line up with plate A","Screw plate A to the horn"],
+  act2:[{a:"check",j:2,label:"3. Check J2 = 2048 ± 15"},{a:"hold",label:"4. 🔒 Lock all joints"}],
+  li2:["Plain horn on J2's back shaft","Plate B onto it"],
+  hw:["8× M3×6 (servo bag)"]},
+ {k:"forearm",t:"Forearm (on the bench)",img:"step7.jpg",
+  li:["J2 → J3 cable (438 mm) into J3, J3 → J4 link (75 mm), 12 V tap (49 mm) into J4's spare port","Both servos into the front half","Plain horns on the back shafts of J3 and J4","Close the rear half","LM2596 onto its pins and hooks, tap soldered to IN, output wires taped, cover on"],
+  hw:["7× M3×12 halves","2× M3×6 LM2596 cover"]},
+ {k:"elbow",t:"Elbow",img:"step8.jpg",
+  act:[{a:"limit",label:"1. Torque limit 40%"},{a:"center",j:3,label:"2. Centre J3"}],
+  li:["Forearm between the plates, straight in line with the upper arm","J3 horn on, plate A to it","Plate B to J3's plain horn"],
+  act2:[{a:"check",j:3,label:"3. Check J3 = 2048 ± 15"},{a:"hold",label:"4. 🔒 Lock all joints"}],
+  hw:["8× M3×6 (servo bag)"]},
+ {k:"wrist",t:"Wrist",img:"step9.jpg",
+  act:[{a:"limit",label:"1. Torque limit 40%"},{a:"center",j:4,label:"2. Centre J4"}],
+  li:["Wrist bracket straight in line with the forearm","J4 horn on, bracket screwed to both horns"],
+  act2:[{a:"check",j:4,label:"3. Check J4 = 2048 ± 15"},{a:"hold",label:"4. 🔒 Lock all joints"},{a:"scan",label:"5. Scan: all 4 answer"}],
+  hw:["8× M3×6 (servo bag)"]},
+ {k:"health",t:"Health check",img:null,
+  li:["Base clamped or bolted to the table","Torque off: move every joint end to end by hand. Nothing catches, no cable pulls tight","Run the Check tab: readings, hand check, move check (1900 / 2200 / centre on every joint)","Report shows OK on all 4"],
+  act:[{a:"gocheck",label:"Open the Check tab"}]},
+ {k:"head",t:"Head (when it's printed)",img:null,
+  li:["Solder the screen wires first (you can't reach the pads later)","Screen board into the head front, glass in the frame, 4 × M2×6 into the posts","XIAO into its ring in the head back","Ear servo (MG90S) through the back wall, 2 × M2×6","Close the head: 4 × M2×6 from the sides","Jaws: driven jaw on the ear-servo horn, idler jaw on the 625ZZ + sleeve","Tip pads onto the jaws"],
+  hw:["10× M2×6","625ZZ bearing","idler sleeve v2b"],
+  note:"Head wiring and the XIAO firmware come next. The arm runs without the head."},
+ {k:"moves",t:"Safe range, record & play",img:null,
+  li:["Move tab → Safe range: Start, move each joint slowly to both safe ends, Save","Move tab → Record: name it, Start, pose the arm slowly by hand, Stop & save","Move tab → Play: pick it, ▶ Play. Hands clear. 60% only if J2 can't lift at 40%","Record 2–3 short moves for the demo (wave, look around, bow)"],
+  act:[{a:"gomove",label:"Open the Move tab"}],
+  note:"Every move and playback stays inside the saved safe range. ■ Torque OFF at the top stops anything at once."}
+];
+
+const BOM=[{"cat": "Motion", "n": "Feetech STS3215 C018 bus servo (12 V, 1:345)", "q": 4, "spec": "45.2 \u00d7 24.7 \u00d7 35 mm (same case as C001), about 55 g, 30 kg\u00b7cm stall / 2.7 A at 12 V, 4\u201314 V", "use": "J1 base yaw, J2 shoulder, J3 elbow, J4 wrist pitch"}, {"cat": "Motion", "n": "MG90S micro servo (metal gear)", "q": 2, "spec": "22.8 \u00d7 12.2 \u00d7 22.5 mm, 13.4 g, 5 V", "use": "J5 wrist roll (hangs under the wrist web) and the head ears; both driven by the XIAO"}, {"cat": "Motion", "n": "MG90S horns", "q": 2, "spec": "come with the servo", "use": "Double-arm horn on the driven jaw, round \u00d820 horn under the head (J5)"}, {"cat": "Motion", "n": "STS3215 horn disc, 25T", "q": 4, "spec": "ships with the servo; \u00d820, four holes on a 9.9 mm square", "use": "One per servo; the next link bolts to it with 4 \u00d7 M3\u00d76 (servo bag)"}, {"cat": "Motion", "n": "STS3215 passive horn (rear idler shaft)", "q": 3, "spec": "the second horn in the servo box; \u00d820", "use": "J2, J3, J4 back shafts: plate B, the forearm and the wrist bracket screw to it with 4 \u00d7 M3\u00d76"}, {"cat": "Bearings", "n": "6808-2RS bearing", "q": 1, "spec": "40 \u00d7 52 \u00d7 7", "use": "Turntable"}, {"cat": "Bearings", "n": "625ZZ bearing", "q": 1, "spec": "5 \u00d7 16 \u00d7 5", "use": "Gripper idler jaw: held by a printed sleeve on an M3\u00d712 (no M5 bolt)"}, {"cat": "Fasteners", "n": "M2\u00d74 cap screw", "q": 2, "spec": "ISO 4762 socket head", "use": "horn screw (J5) \u00d72"}, {"cat": "Fasteners", "n": "M2\u00d75 cap screw", "q": 4, "spec": "ISO 4762 socket head", "use": "servo ear screw \u00d72, horn screw \u00d72"}, {"cat": "Fasteners", "n": "M2\u00d76 cap screw", "q": 2, "spec": "ISO 4762 socket head", "use": "servo ear screw (self-tapping) \u00d72"}, {"cat": "Fasteners", "n": "M3\u00d712 cap screw", "q": 24, "spec": "ISO 4762 socket head", "use": "lid screw \u00d75 (from the top, into inserts), J1 cover \u00d74, hub \u2192 platter \u00d73, yoke-cover screw \u00d74, case screw \u00d77, gripper idler \u00d71"}, {"cat": "Fasteners", "n": "M3 heat-set threaded insert (HANGLIFE M3\u00d75\u00d74, pack of 100)", "q": 8, "spec": "brass, OD 5.0 mm, length 4.0 mm; printed hole \u00d84.0 with a 0.4 mm lead-in; press in with a soldering iron at about 220 \u00b0C", "use": "Lid posts in the base \u00d75 (lid screws), platter underside \u00d73 (hub screws); spares for later insert holes"}, {"cat": "Fasteners", "n": "Servo-kit screws", "q": 1, "spec": "each STS3215 ships with M3\u00d76 horn screws, the M3 horn-centre screw and M2\u00d76 self-tapping case screws", "use": "Every horn joint uses the M3\u00d76 from the servo bags: J1 horn \u2192 platter \u00d74, plates A/B and wrist bracket \u2192 horns \u00d724; one centre screw per horn; head: 4 \u00d7 M2\u00d76 self-tappers through the board into the posts, 4 \u00d7 M2\u00d76 from the sides to close the head; head v3: + 1 \u00d7 M2\u00d76 XIAO bar, 2 \u00d7 M2\u00d76 ear-servo strap, 2 \u00d7 M2\u00d76 roll-servo strap"}, {"cat": "Electronics", "n": "Waveshare Bus Servo Adapter (A)", "q": 1, "spec": "42 \u00d7 33 mm, USB-C to the PC, DC input", "use": "Sits in the base pod on 4 posts, 4 \u00d7 M2\u00d76 (older v8 base: glue-in clamp kit). USB-C, DC jack and terminal at the back. Jumpers on B"}, {"cat": "Electronics", "n": "12 V 5 A power supply, 5.5 \u00d7 2.1 mm plug, centre +", "q": 1, "spec": "any 12 V brick of 3 A or more, centre positive (we use a SANSUN 12 V 5 A)", "use": "Into the adapter DC jack; the whole arm runs from it"}, {"cat": "Electronics", "n": "Waveshare 2.8in resistive touch LCD (HX8347D, XPT2046, SPI)", "q": 1, "spec": "board 79.9 \u00d7 50.8 mm, holes 74.9 \u00d7 45.8, active 57.6 \u00d7 43.2; 5 V in, 3.3 V logic", "use": "Face. Sits on 4 posts in the head front, glass showing through the open frame"}, {"cat": "Electronics", "n": "XIAO ESP32S3", "q": 1, "spec": "21 \u00d7 17.8 mm", "use": "Head: screen, ears and wrist roll. The laptop tells it what to do over Wi-Fi; USB only for flashing"}, {"cat": "Electronics", "n": "5 V buck module", "q": 1, "spec": "LM2596, 43 \u00d7 21 mm, set to 5.0 V before mounting", "use": "Forearm outer side: clicks onto 2 pins and 2 snap hooks, vented cover with 2 \u00d7 M3\u00d76. 5 V for the roll servo and the head"}, {"cat": "Electronics", "n": "USB-C cable, slim plug", "q": 1, "spec": "plug body \u2264 12 \u00d7 7 mm; the 13 \u00d7 7.5 window lines up with the adapter port", "use": "Adapter to the PC, plugged straight through the base wall"}, {"cat": "Cables", "n": "3-pin bus servo cable (5264 plugs both ends)", "q": 4, "spec": "one ships with each servo; lengths below include 20 mm spare", "use": "Flat, plug to plug: adapter\u2192J1 152 mm, J1\u2192J2 247, J2\u2192J3 438, J3\u2192J4 75 mm. J2\u2192J3 needs a splice: keep the pin order straight (pin 1 to pin 1), mark and tape it, keep it out of the channels"}, {"cat": "Cables", "n": "Power tap, 2 wires", "q": 1, "spec": "49 mm, 5264 plug on one end, data wire cut and insulated", "use": "J4 spare port \u2192 LM2596 on the forearm (12 V)"}, {"cat": "Cables", "n": "Head lead, 3 wires + 3-pin plug", "q": 1, "spec": "about 100 mm", "use": "5 V, GND and the roll-servo signal from the wrist up into the head. Unplug it to run the head on its own"}, {"cat": "Cables", "n": "Heat-shrink tube 3:1, \u00d84", "q": 1, "spec": "150 mm, black", "use": "8 mm strain-relief cuffs at the ends of the five joint loops"}, {"cat": "Cables", "n": "Zip tie 2.5 \u00d7 100 mm", "q": 4, "spec": "nylon", "use": "Tie point in the base where the J1 twist loop starts; spares"}, {"cat": "Other", "n": "Rubber feet, \u00d816", "q": 4, "spec": "stick-on, sit in 1.2 mm recesses", "use": "Base underside"}, {"cat": "Other", "n": "Filament", "q": 4, "spec": "PLA (black base, white, light grey), TPU 95A for the 2 tip pads", "use": "about 500 g printed including supports"}], PRINTS=[{"file": "01_base_tub_v10.stl", "mat": "black", "size": [166.0, 168.0, 41.6], "note": "Base tub v10. Floor face down. Supports only for the DC-jack hole and the hex pockets."}, {"file": "02_base_lid_v11.stl", "mat": "white", "size": [156.0, 156.0, 19.7], "note": "Base lid v11 (bearing seat). Upside down: top face on the bed, bearing seat open to the bed. Hex traps open to the bed. Only a few cm\u00b3 of support under the rib ends and post bosses."}, {"file": "03_platter_yoke_v4.stl", "mat": "white", "size": [130.0, 130.0, 70.0], "note": "Platter + J2 yoke v4 (one piece). Flat underside on the bed, yoke up. No supports needed under the disk."}, {"file": "04_hub_v3.stl", "mat": "white", "size": [42.6, 42.6, 16.5], "note": "Hub v3 (clamps the 6808 bearing). Upside down: the cut face on the bed. No supports."}, {"file": "05_j1_cover_v2.stl", "mat": "white", "size": [41.6, 48.8, 9.0], "note": "J1 cover v2. Top face down on the bed. No supports. Prints on the base tub plate."}, {"file": "06_yoke_cover.stl", "mat": "white", "size": [33.6, 62.4, 5.6], "note": "Yoke rear cover (J2). Mating face on the bed. Flat plate with the \u00d821.2 passive-horn hole. Inside: recesses for the servo's rear block and pins."}, {"file": "07_upper_arm_plate_A.stl", "mat": "white", "size": [48.0, 154.0, 7.0], "note": "Upper arm plate A (horn side). Inner face on the bed. Flat plate, no supports."}, {"file": "08_upper_arm_plate_B.stl", "mat": "white", "size": [48.0, 154.0, 12.6], "note": "Upper arm plate B (passive-horn side). Outer face on the bed, the two passive-horn spigots pointing up. No supports: the small steps inside the four screw counterbores bridge."}, {"file": "09_forearm_front.stl", "mat": "white", "size": [48.0, 141.0, 27.2], "note": "Forearm front half (J3 + J4 pockets). Outer skin on the bed, both servo pockets facing up. Supports in the two \u00d818 horn holes. Inside: recesses for the servos' raised top plates."}, {"file": "10_forearm_rear.stl", "mat": "white", "size": [48.0, 141.0, 14.0], "note": "Forearm rear half. Outer skin on the bed. The skin is flat now (no pivot bosses), with two \u00d821.2 holes for the passive horns. Inside: recesses for the servos' rear blocks and pins."}, {"file": "11_lm2596_cover.stl", "mat": "grey", "size": [37.2, 55.8, 17.8], "note": "LM2596 buck cover (vented). Vented top on the bed, open side and screw ears up. Prints without supports; the vent slots bridge."}, {"file": "12_wrist_bracket_v2.stl", "mat": "white", "size": [67.1, 53.2, 37.0], "note": "Wrist bracket v2 (carries the J5 roll MG90S). On its side: the U (both cheek edges and the web edge) flat on the bed, so every layer is a full U and the cheek-to-web corners are never split between layers. Build-plate supports only under the 2 strap posts. 4 walls, 25% infill recommended."}, {"file": "13_head_front_v3.stl", "mat": "white", "size": [85.3, 57.4, 22.0], "note": "Head A front v3 (screen bezel). Face down on the bed, posts up. No supports."}, {"file": "14_head_back_v3.stl", "mat": "white", "size": [85.3, 57.4, 30.2], "note": "Head A back v3 (XIAO pocket, ear servo). Back face down. Supports under the back wall and in the horn recess, as before."}, {"file": "15_xiao_bar.stl", "mat": "white", "size": [26.6, 14.3, 2.2], "note": "XIAO hold-down bar. Flat on the bed. No supports."}, {"file": "16_ear_servo_strap.stl", "mat": "white", "size": [25.2, 8.0, 2.0], "note": "Ear servo strap. Flat on the bed. No supports."}, {"file": "17_roll_servo_strap.stl", "mat": "white", "size": [8.0, 28.0, 2.0], "note": "Roll servo strap. Flat on the bed. No supports."}, {"file": "18_jaw_driven.stl", "mat": "lgrey", "size": [26.0, 82.8, 6.0], "note": "Jaw, driven (on the MG90S horn). Back face on the bed, pad notch and tooth side facing up. Flat plate, no supports. The horn screw heads sit in counterbores on the bed face."}, {"file": "19_jaw_idler.stl", "mat": "lgrey", "size": [25.8, 81.4, 6.0], "note": "Jaw, idler (on a 625ZZ). Back face on the bed, pad notch and bearing seat facing up. Flat plate, no supports."}, {"file": "20_idler_sleeve.stl", "mat": "white", "size": [7.4, 7.4, 6.6], "note": "Idler sleeve. Flange on the bed, tube up. No supports. PETG wears better than PLA if you have it."}, {"file": "21_tip_pad_L_TPU.stl", "mat": "tpu", "size": [5.1, 21.8, 4.8], "note": "Tip pad L. Flat, TPU 95A, 100% infill, slow (\u2264 25 mm/s)."}, {"file": "22_tip_pad_R_TPU.stl", "mat": "tpu", "size": [5.1, 21.8, 4.8], "note": "Tip pad R. Flat, TPU 95A, 100% infill, slow (\u2264 25 mm/s)."}, {"file": "23_bearing_shim_0.4mm.stl", "mat": "white", "size": [44.0, 44.0, 0.4], "note": "Bearing shim 0.4 mm (try). Flat, 0.2 mm layers. Spare thickness: see the 0.6 mm shim."}, {"file": "23_bearing_shim_0.6mm.stl", "mat": "white", "size": [44.0, 44.0, 0.6], "note": "Bearing shim 0.6 mm (start here). Flat. Print all four at 0.2 mm layers. Start with 0.6 (0.4 mm gap). If the platter turns freely, try the 0.4 shim for a tighter 0.2 mm gap; if it drags, go thicker."}, {"file": "23_bearing_shim_0.8mm.stl", "mat": "white", "size": [44.0, 44.0, 0.8], "note": "Bearing shim 0.8 mm (if it drags). Flat, 0.2 mm layers. Use if the platter drags on the lid."}, {"file": "23_bearing_shim_1.0mm.stl", "mat": "white", "size": [44.0, 44.0, 1.0], "note": "Bearing shim 1.0 mm (if it drags). Flat, 0.2 mm layers. Use if the platter still drags with 0.8."}, {"file": "head_option_B/B_head_front.stl", "mat": "white", "size": [69.0, 54.0, 22.0], "note": "Head B front (alternative head). Face down on the bed. Printed on Plate G."}, {"file": "head_option_B/B_head_back.stl", "mat": "white", "size": [69.0, 54.0, 30.3], "note": "Head B back (alternative head). Back face down. Printed on Plate G."}, {"file": "head_option_B/B_screen_clamp_L.stl", "mat": "white", "size": [5.0, 48.1, 2.0], "note": "Head B screen clamp L. Flat on the bed."}, {"file": "head_option_B/B_screen_clamp_R.stl", "mat": "white", "size": [5.0, 48.1, 2.0], "note": "Head B screen clamp R. Flat on the bed."}, {"file": "head_option_B/B_xiao_bar.stl", "mat": "white", "size": [26.6, 14.3, 2.2], "note": "Head B XIAO bar. Flat on the bed."}, {"file": "head_option_B/ear_servo_strap_B.stl", "mat": "white", "size": [25.2, 8.0, 2.0], "note": "Head B ear servo strap. Flat on the bed."}, {"file": "extras/adapter_clamp_block_L.stl", "mat": "white", "size": [14.0, 7.9, 8.8], "note": "Adapter clamp block L (optional). Only for a base without adapter screw posts (v8). Flat side down."}, {"file": "extras/adapter_clamp_block_R.stl", "mat": "white", "size": [14.0, 7.9, 8.8], "note": "Adapter clamp block R (optional). Same as block L."}, {"file": "extras/adapter_clamp_tab_L.stl", "mat": "white", "size": [9.2, 12.9, 4.0], "note": "Adapter clamp tab L (optional). Same as block L."}, {"file": "extras/adapter_clamp_tab_R.stl", "mat": "white", "size": [9.2, 12.9, 4.0], "note": "Adapter clamp tab R (optional). Same as block L."}];
+const esc=t=>String(t??"").replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"})[c]);
+const HTMLS={
+ intro:()=>`<p class="lead">Bunny Arm is a 4-joint desk robot arm: Feetech STS3215 bus servos, a 3D-printed body and a screen face. This app takes you from loose parts to a moving arm. Work down the steps on the left; tick things off as you go. Your progress is saved on this laptop.</p>
+  <div class="msg info"><b>How it's wired.</b> Laptop ⇄ USB ⇄ Waveshare Bus Servo Adapter (A) ⇄ one 3-wire chain J1 → J2 → J3 → J4. The adapter also feeds the servos 12 V. The head (screen, ears, wrist roll) runs on its own XIAO ESP32S3 and talks to the laptop over Wi-Fi.</div>
+  <div class="row"><a href="/model" target="_blank"><button class="pri">Open the 3D model ↗</button></a><span class="res">Explode it, hover any part for its name, size and screws.</span></div>
+  <h3 style="margin:18px 0 6px">Parts to buy</h3>
+  <table><thead><tr><th>Part</th><th>Qty</th><th>What / where it goes</th></tr></thead><tbody>${BOM.filter(r=>r.cat!="Printed").map(r=>`<tr><td><b>${esc(r.n)}</b><div class="res">${esc(r.spec)}</div></td><td>${esc(r.q)}</td><td class="res">${esc(r.use)}</td></tr>`).join("")}</tbody></table>
+  <h3 style="margin:18px 0 6px">Software</h3>
+  <ul class="blist"><li><span>Windows laptop with Python 3. Double-click <b>ARM_DOCTOR.bat</b>: the first time it sets up Python packages by itself (feetech-servo-sdk, pyserial).</span></li><li><span>Keep the black window open while you use the app. Only one program can use the servo port at a time (close Arduino IDE, Codex, the Feetech tool).</span></li></ul>`,
+ prints:()=>`<p class="lead">Every part, already turned the right way for the bed. Click to download. Bambu P2S settings: 0.2 mm layers, 3 walls, 15–20% gyroid, supports from the build plate only (only where the note says). Brim small parts.</p>
+  <table><thead><tr><th>File</th><th>Colour</th><th>Size (mm)</th><th>How it sits</th></tr></thead><tbody>${PRINTS.map(p=>`<tr><td><a href="/files/${p.file}">${p.file}</a></td><td>${esc(p.mat)}</td><td class="res">${p.size.join(" × ")}</td><td class="res">${esc(p.note)}</td></tr>`).join("")}</tbody></table>
+  <div class="note">Printed the older base (v8, adapter on snap clips)? The clips break. Print the retrofit kit instead of a new base: <a href="/files/extras/adapter_clamp_block_L.stl">block L</a> · <a href="/files/extras/adapter_clamp_block_R.stl">block R</a> · <a href="/files/extras/adapter_clamp_tab_L.stl">tab L</a> · <a href="/files/extras/adapter_clamp_tab_R.stl">tab R</a>.</div>`,
+ ids:()=>`<div class="act"><b>Laptop does this</b><div class="row"><button class="pri" id="idScan">1. Scan (one servo only)</button><span id="idFound" class="res"></span></div>
+  <div class="row">2. Make it <select id="idNew" style="background:#fff;color:#1d1c1a;border-color:var(--line)"><option value="1">ID 1 · J1 base</option><option value="2">ID 2 · J2 shoulder</option><option value="3">ID 3 · J3 elbow</option><option value="4">ID 4 · J4 wrist</option><option value="5">ID 5 · spare</option></select><button class="pri" id="idSet" disabled>Set ID</button></div><div class="out" id="idOut"></div></div>`
+};
+let idOld=null;
+function wireIds(){const say=(c,h)=>$("#idOut").innerHTML=`<div class="msg ${c}">${h}</div>`;
+  $("#idScan").onclick=async()=>{$("#idFound").innerHTML='<span class="spin"></span>';const d=await api("scan");if(d.error){$("#idFound").textContent="";return say("bad",d.error)}
+    const ids=Object.keys(d.found).map(Number);
+    if(ids.length!=1){idOld=null;$("#idSet").disabled=true;$("#idFound").textContent="";return say(ids.length?"warn":"bad",ids.length?`${ids.length} servos answer (${ids.join(", ")}). Unplug all but one.`:"No servo answers. Check 12 V, the cable and the jumpers (B).")}
+    idOld=ids[0];$("#idSet").disabled=false;$("#idFound").innerHTML=`Found <b>ID ${idOld}</b>`;$("#idOut").innerHTML=""};
+  $("#idSet").onclick=async()=>{const nw=+$("#idNew").value;const d=await api("setid",{old:idOld,new:nw});if(d.error)return say("bad",d.error);
+    say(d.ok?"ok":"bad",d.ok?`Done: this servo is now <b>ID ${nw}</b>. Write “${nw}” on its case. Unplug it, plug in the next one, Scan again.`:"Write failed. Scan again.");$("#idSet").disabled=true;idOld=null;$("#idFound").textContent=""}}
+const BS={cur:0,ticks:{},done:{}};
+const OLDORDER=["print","bus","j1","j1horn","turntable","lid","j2","upper","forearm","elbow","wrist","health","head","moves"];
+function bload(){try{const v2=localStorage.getItem("bunnybuild2");
+  if(v2){Object.assign(BS,JSON.parse(v2))}else{const o=JSON.parse(localStorage.getItem("bunnybuild")||"null");
+    if(o){BS.done={};BS.ticks={};for(const[i,v]of Object.entries(o.done||{}))if(OLDORDER[i])BS.done[OLDORDER[i]]=v;
+      for(const[t,v]of Object.entries(o.ticks||{})){const[i,...r]=t.split(":");if(OLDORDER[i])BS.ticks[[OLDORDER[i],...r].join(":")]=v}
+      BS.cur=Math.max(0,B.findIndex(x=>x.k==OLDORDER[o.cur||0]))}}}catch(e){}}
+function bsave(){try{localStorage.setItem("bunnybuild2",JSON.stringify(BS))}catch(e){}}
+function bdrawNav(){
+  const n=B.filter(x=>BS.done[x.k]).length;$("#bprog").style.width=(100*n/B.length)+"%";$("#bprogTxt").textContent=`${n} of ${B.length} steps done`;
+  $("#bsteps").innerHTML=B.map((s,i)=>`<li class="${i==BS.cur?"cur":""} ${BS.done[s.k]?"done":""}" data-b="${i}"><span class="dot">${BS.done[s.k]?"✓":i+1}</span>${s.t}</li>`).join("");
+  $$("[data-b]").forEach(li=>li.onclick=()=>{BS.cur=+li.dataset.b;bsave();bdraw()})}
+function actHtml(list,k){return list?`<div class="act"><b>Laptop does this — keep hands clear while a servo moves</b><div class="row">${list.map((a,j)=>`<button class="${a.a=="off"?"":"pri"}" data-act="${k}:${j}">${a.label}</button>`).join("")}</div><div class="out" id="out_${k}"></div></div>`:""}
+function liHtml(list,k){return list?`<ul class="blist">${list.map((t,j)=>{const id=B[BS.cur].k+":"+k+":"+j,on=BS.ticks[id];return `<li class="${on?"ticked":""}"><input type="checkbox" data-tick="${id}" ${on?"checked":""}><span>${t}</span></li>`}).join("")}</ul>`:""}
+function bdraw(){const s=B[BS.cur],i=BS.cur;
+  $("#bcard").innerHTML=`<h2>${i+1}. ${s.t}</h2>
+   ${s.img?`<img class="bimg" src="/img/${s.img}" alt="${s.t}" onerror="this.style.display='none'">`:""}
+   ${s.html?HTMLS[s.html]():""}${actHtml(s.act,"a")}${liHtml(s.li,"l")}${actHtml(s.act2,"b")}${liHtml(s.li2,"m")}
+   ${s.hw?`<div class="hw">${s.hw.map(h=>`<span>${h}</span>`).join("")}</div>`:""}
+   ${s.note?`<div class="note">${s.note}</div>`:""}
+   <div class="nav2"><button id="bprev" ${i==0?"disabled":""}>← Back</button>
+   <button class="pri" id="bdone">${BS.done[s.k]?"✓ Done — next":"Mark done & next →"}</button></div>`;
+  if(s.html=="ids")wireIds();
+  $$("[data-tick]").forEach(c=>c.onchange=()=>{BS.ticks[c.dataset.tick]=c.checked;c.parentElement.classList.toggle("ticked",c.checked);bsave()});
+  $$("[data-act]").forEach(b=>b.onclick=()=>runAct(b));
+  $("#bprev").onclick=()=>{BS.cur=Math.max(0,i-1);bsave();bdraw()};
+  $("#bdone").onclick=()=>{BS.done[s.k]=true;BS.cur=Math.min(B.length-1,i+1);bsave();bdraw();window.scrollTo(0,0)};
+  bdrawNav()}
+async function runAct(btn){const[k,j]=btn.dataset.act.split(":"),s=B[BS.cur],a=(k=="a"?s.act:s.act2)[+j],out=$("#out_"+k);
+  const say=(cls,h)=>out.innerHTML=`<div class="msg ${cls}">${h}</div>`;
+  if(a.a=="gocheck"){setMode("check");return}if(a.a=="gomove"){setMode("move");return}
+  out.innerHTML='<span class="spin"></span> working…';
+  try{
+   if(a.a=="scan"){const d=await api("scan");if(d.error)return say("bad",d.error);const ids=Object.keys(d.found).map(Number);
+     say(ids.length?"ok":"bad",ids.length?`Answering: ${ids.map(x=>NAME[x]||("ID "+x)).join(", ")}`:"No servo answers. Open Check → Find servos.")}
+   else if(a.a=="limit"){const d=await api("limit");say(d.error||d.errors.length?"warn":"ok",d.error||(d.errors.length?d.errors.join("; ")+" (joints not plugged in yet are fine)":"Torque limited to 40% on all joints."))}
+   else if(a.a=="hold"){const d=await api("hold");if(d.error)return say("bad",d.error);const h=d.held||{};const ks=Object.keys(h);
+     say(ks.length?"ok":"bad",ks.length?"🔒 Locked where they are: "+ks.map(k=>`${NAME[k]} ${h[k]}`).join(", ")+". They hold at 40% while you work.":"No joint answered.")}
+   else if(a.a=="off"){const d=await api("torque",{on:false});say(d.error?"bad":"ok",d.error||"Torque off: the joints turn freely by hand.")}
+   else if(a.a=="center"){const d=await api("move",{id:a.j,pos:2048});if(d.error)return say("bad",d.error);
+     say(d.reached?"ok":"bad",d.reached?`${NAME[a.j]} is holding at ${d.pos}. Fit the horn now, without turning the shaft. It stays locked until you press Torque OFF.`:`${NAME[a.j]} stopped at ${d.pos??"?"}, not 2048. Something is blocking it, or it isn't connected.`)}
+   else if(a.a=="check"){const d=await api("status");if(d.error)return say("bad",d.error);const r=d.rows[a.j];if(!r)return say("bad",`${NAME[a.j]} doesn't answer.`);
+     const off=r.pos-2048;say(Math.abs(off)<=15?"ok":"bad",Math.abs(off)<=15?`${NAME[a.j]} at ${r.pos} (${off>=0?"+":""}${off}). Horn is on centre ✓`:`${NAME[a.j]} at ${r.pos} (${off>=0?"+":""}${off}): off centre. Pull the horn, press "Centre" again, refit.`)}
+  }catch(e){say("bad",String(e))}}
+function setMode(m){$$(".tabs button").forEach(b=>b.classList.toggle("on",b.dataset.mode==m));$("#buildMode").style.display=m=="build"?"":"none";$("#checkMode").style.display=m=="check"?"":"none";$("#moveMode").style.display=m=="move"?"block":"none";if(m=="move")files();try{localStorage.setItem("bunnymode",m)}catch(e){}window.scrollTo(0,0)}
+$$(".tabs button").forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
+
+// ================= MOVE MODE =================
+let liveT=null,cal={};
+function setModeMove(){}
+async function files(){const d=await api("files");if(d.error)return;cal=d.limits||{};
+  $("#playSel").innerHTML=d.recordings.length?d.recordings.map(r=>`<option>${r}</option>`).join(""):"<option value=''>no recordings yet</option>";drawSweep({})}
+function pct(v){return (100*v/4095).toFixed(2)+"%"}
+function drawSweep(L){$("#swRows").innerHTML=J.map(i=>{const lo=(L.lo||{})[i],hi=(L.hi||{})[i],now=(L.pos||{})[i],c=cal[i];
+  return `<tr><td>${NAME[i]}</td><td><div class="bar">${lo!=null?`<span class="rng" style="left:${pct(lo)};width:${pct(hi-lo)}"></span>`:""}${c?`<span class="sv" style="left:${pct(c[0])};width:${pct(c[1]-c[0])}"></span>`:""}${now!=null?`<span class="now" style="left:${pct(now)}"></span>`:""}</div></td><td>${now??"–"}</td><td>${lo??"–"}</td><td>${hi??"–"}</td><td>${c?c[0]+"–"+c[1]:"–"}</td></tr>`}).join("")}
+function poll(on,fn){clearInterval(liveT);if(on)liveT=setInterval(async()=>{const L=await api("live");fn(L);if(!L.busy){clearInterval(liveT);fn(L,true)}},150)}
+$("#swStart").onclick=async()=>{const d=await api("sweep_start");if(d.error)return msg("#swMsg","bad",d.error);
+  msg("#swMsg","info","Torque is off. Move each joint <b>slowly</b> to one end of its safe travel and back to the other end. Stop before anything hits or a cable pulls tight. Then press Save.");
+  $("#swSave").disabled=$("#swCancel").disabled=false;$("#swStart").disabled=true;poll(true,(L,end)=>{drawSweep(L);$("#swInfo").textContent=end?"":L.t+" s";if(L.msg)msg("#swMsg","bad",L.msg+". Press Cancel, then ■ Torque OFF, and start again.")})};
+async function swEnd(save){const d=await api("job_stop",{save});$("#swSave").disabled=$("#swCancel").disabled=true;$("#swStart").disabled=false;$("#swInfo").textContent="";
+  if(save){const sk=d.skipped||[];msg("#swMsg",sk.length?"warn":"ok","Saved: "+Object.entries(d.saved||{}).map(([k,v])=>`${NAME[k]} ${v.min}–${v.max}`).join(", ")+(sk.length?`. Not saved: ${sk.map(i=>NAME[i]).join(", ")} (moved too little, or crossed the 0 / 4095 point). Run it again for those.`:""))}else msg("#swMsg","info","Cancelled, nothing saved.");files()}
+$("#swSave").onclick=()=>swEnd(true);$("#swCancel").onclick=()=>swEnd(false);
+function drawRec(L){const lim=L.lim||{},over=L.over||{},pos=L.pos||{};
+  $("#recRows").innerHTML=J.map(i=>{const l=lim[i]||cal[i],p=pos[i],o=over[i];
+   return `<tr style="${o?"background:var(--badbg)":""}"><td>${NAME[i]}</td><td><div class="bar">${l?`<span class="rng" style="left:${pct(l[0])};width:${pct(l[1]-l[0])}"></span>`:""}${p!=null?`<span class="now" style="left:${pct(p)};${o?"background:var(--bad)":""}"></span>`:""}</div></td><td>${p??"–"}</td><td class="${o?"bad":l?"ok":""}">${o?"OFF LIMIT: move it back":l?"in range":"no safe range saved"}</td></tr>`}).join("")}
+$("#recStart").onclick=async()=>{const d=await api("record_start",{max_s:60,feel:$("#recFeel").checked});if(d.error)return msg("#recMsg","bad",d.error);
+  if(d.wide&&d.wide.length){msg("#recMsg","warn",`Careful: the saved safe range for ${d.wide.map(i=>NAME[i]).join(", ")} is almost a full turn, so it can't protect it. Stop, redo Safe range for it smaller, then record.`)}
+  msg("#recMsg","info","Recording. Torque is off: move the arm by hand, slowly. Press Stop &amp; save when done (stops by itself at 60 s).");$("#recStart").disabled=true;$("#recStop").disabled=false;
+  poll(true,(L,end)=>{$("#recT").textContent=L.t+" s · "+L.n+" samples";drawRec(L);if(end&&!$("#recStop").disabled)$("#recStop").click()})};
+$("#recStop").onclick=async()=>{$("#recStop").disabled=true;const d=await api("job_stop",{name:$("#recName").value});$("#recStart").disabled=false;
+  if(d.error)return msg("#recMsg","bad",d.error);msg("#recMsg",d.wrapped&&d.wrapped.length?"bad":d.samples>10?"ok":"warn",`Saved <b>${d.saved}</b>: ${d.samples} samples, ${(+d.seconds).toFixed(1)} s.`+(d.trimmed&&d.trimmed.length?` ${d.trimmed.map(i=>NAME[i]).join(", ")} went past its safe range: the file holds it at the edge for those moments, so it plays safely.`:""));
+  const m=$("#recName").value.match(/^(.*?)(\d+)$/);if(m)$("#recName").value=m[1]+(+m[2]+1);files()};
+$("#playGo").onclick=async()=>{const n=$("#playSel").value;if(!n)return msg("#playMsg","warn","Record something first.");
+  const d=await api("play",{name:n,limit:+$("#playLim").value});if(d.error)return msg("#playMsg","bad",d.error);
+  msg("#playMsg","warn","<b>Keep hands clear.</b> Moving to the start pose…");poll(true,(L,end)=>{if(L.error)msg("#playMsg","bad",L.error);else msg("#playMsg",end?"ok":"warn",(L.msg||"…")+(end?"":" "+L.t+" s"))})};
+$("#playStop").onclick=async()=>{await api("job_stop",{});await api("torque",{on:false});msg("#playMsg","info","Stopped. Torque off.")};
+$("#filesRefresh").onclick=files;
+bload();bdraw();files();
+go(0);drawHand();drawMoves();load();ports();if(DEMO)conn("ok","DEMO · fake servos");
+try{setMode(localStorage.getItem("bunnymode")||"build")}catch(e){setMode("build")}
+</script></body></html>"""
+
+
+def main():
+    srv = ThreadingHTTPServer((HOST, PORT_HTTP), H)
+    url = f"http://{HOST}:{PORT_HTTP}/"
+    print(f"Arm Doctor running at {url}" + ("  (DEMO: fake servos)" if DEMO else ""))
+    print("Keep this window open. Close it (or Ctrl+C) when you're done.")
+    try: webbrowser.open(url)
+    except Exception: pass
+    try: srv.serve_forever()
+    except KeyboardInterrupt: pass
+
+
+if __name__ == "__main__":
+    main()

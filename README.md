@@ -1,0 +1,97 @@
+# Bunny Arm (RoboticArm)
+
+A 3D-printed desk robot arm with a screen face. Four Feetech STS3215 bus servos drive the arm, two MG90S micro servos drive the wrist roll and the head, and a XIAO ESP32S3 runs the screen in the head. A Windows laptop controls the arm over USB and, later, follows a person with its webcam.
+
+**Current version: Vb11** (base v10, lid v11, head A v3, wrist bracket v2). Only Vb11 is kept in this repo.
+
+<p align="center">
+  <img src="docs/images/hero_bunny.png" height="420" alt="Bunny Arm Vb11 in the Bunny pose">
+  <img src="docs/images/hero_ready.png" height="420" alt="Bunny Arm Vb11 in the Ready pose">
+</p>
+
+## Status
+
+| Area | State |
+|---|---|
+| Mechanical design (Vb11) | Done. All parts printable on a Bambu P2S. |
+| Arm (J1–J4) | Built and moving on the first base print (safe ranges recorded). Base v10 / lid v11 is the reprint that fixes the cracks and loose corners of that print. |
+| Calibration | J2–J4 safe ranges measured. **J1 needs a re-sweep.** Positive direction of each joint not measured yet. |
+| Head | Two designs; Plate G prints both to choose from (A is the default in the model). **No head firmware yet.** |
+| Person following | Not started. Plan: laptop webcam + Python. |
+
+Full list: [docs/known-issues.md](docs/known-issues.md).
+
+## Specs
+
+| | |
+|---|---|
+| Joints | J1 base yaw, J2 shoulder, J3 elbow, J4 wrist pitch (STS3215 12 V, 30 kg·cm), J5 wrist roll (MG90S), head ear/gripper servo (MG90S) |
+| Links | Shoulder to elbow 110 mm, elbow to wrist 100 mm, shoulder axis about 112 mm above the desk |
+| Bus | Waveshare Bus Servo Adapter (A), USB-C to the laptop, 1 Mbaud, IDs 1–4 |
+| Power | 12 V 5 A brick into the adapter. A 2-wire tap from J4 feeds an LM2596 set to 5.0 V on the forearm for the roll servo and the head. |
+| Head | Waveshare 2.8" resistive touch LCD (SPI), XIAO ESP32S3, MG90S ear servo |
+| Mass | Printed parts about 317 g, hardware about 427 g |
+| Worst shoulder load | 6.85 kg·cm with the arm straight out (23% of stall): pass through it, don't park there |
+
+## Quick start
+
+**Hardware**
+1. Buy the parts in [docs/bom.md](docs/bom.md).
+2. Print the files in [`hardware/stl/`](hardware/stl) or the ready plates in [`hardware/plates/`](hardware/plates). Settings and orientation: [docs/printing.md](docs/printing.md).
+3. Set the servo IDs, then assemble base to wrist: [docs/assembly.md](docs/assembly.md).
+4. Wiring and cable lengths: [docs/wiring.md](docs/wiring.md).
+
+**Software** (Windows, Python 3)
+1. Plug in 12 V and USB-C.
+2. Double-click [`software/ARM_DOCTOR.bat`](software/ARM_DOCTOR.bat). The first run installs `feetech-servo-sdk` and `pyserial` into a local `.venv`.
+3. The browser opens Arm Doctor at http://127.0.0.1:8765 with Build, Check and Move tabs.
+4. No arm on hand? `python software/arm_doctor.py --demo` runs it with fake servos.
+
+Details: [docs/software.md](docs/software.md).
+
+**3D model:** open [`hardware/viewer/vb11.html`](hardware/viewer/vb11.html) in a browser (download it first; it needs internet for the 3D library). It shows every part, the poses, the cable routes and the BOM.
+
+## Repo map
+
+```
+README.md               this page
+CONTRIBUTING.md         how we work together on this repo
+CHANGELOG.md            what changed in each version
+docs/
+  bom.md                parts to buy
+  printing.md           print settings, orientation, plates
+  assembly.md           build steps, base to head
+  wiring.md             bus, power, head lead, cable lengths
+  software.md           Arm Doctor, desk_arm_bus.py, servo IDs, calibration, the control interface
+  head.md               head A vs head B, screen, XIAO, firmware plan
+  design-notes.md       how the design works and why (joints, torque, fits, poses)
+  known-issues.md       open problems and the to-do list
+  images/               renders and build-step pictures
+hardware/
+  stl/                  every printed part of Vb11, already turned for the bed
+    head_option_B/      the alternative head
+    extras/             adapter clamp kit (only for a base without screw posts)
+  plates/               ready Bambu P2S plates (.3mf)
+  parts.csv             one line per STL: part, colour, size, mass, how it sits
+  viewer/vb11.html      interactive 3D model of the whole arm
+software/
+  arm_doctor.py         local web app: build guide, servo health check, safe range, record and play
+  desk_arm_bus.py       command-line tool (scan, status, move, center, limit, record, play)
+  desk_arm_setup.py     interactive ID setup (older tool)
+  ARM_DOCTOR.bat        Windows launcher
+  desk_arm_calibration.json   measured safe ranges
+  recordings/           recorded moves (CSV, 20 Hz)
+  agent_prompts/        step-by-step prompts for running bench sessions with a coding agent
+```
+
+## Safety
+
+- Clamp or bolt the base to the table before the arm moves.
+- Run `limit 40` (40% torque) at the start of every session. The limit resets at power-off.
+- Keep moves slow (speed 400, acceleration 20) and inside the safe range in `desk_arm_calibration.json`.
+- Four servos can pull well over 5 A if several stall together. Don't hold the arm straight out for long.
+- Set the LM2596 to 5.0 V with a multimeter before anything is connected to its output.
+
+## Credits
+
+STS3215 geometry is from Feetech's official CAD. MG90S and XIAO ESP32S3 geometry from their published CAD. No third-party meshes are included in this repo.
