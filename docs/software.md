@@ -56,7 +56,7 @@ The Follow page makes the arm follow you with the laptop's webcam. Open it from 
 
 **How it works**
 - The page (`software/follow/`) runs in the browser. It loads p5.js and ml5.js from a CDN, so it needs internet.
-- It finds your face (ml5 faceMesh) and your hands (ml5 handPose), runs the moods, and works out the joint angles.
+- It finds your face (ml5 faceMesh) and your hands (ml5 handPose), runs the moods, and works out the joint angles. In Moves 4 it works them out from your hand with inverse kinematics (IK).
 - 20 times a second it sends the angles to Arm Doctor (`/api/follow_frame`). Arm Doctor's follow worker turns them into servo steps and drives J1–J4.
 
 **On the page**
@@ -68,24 +68,30 @@ The Follow page makes the arm follow you with the laptop's webcam. Open it from 
 | Torque OFF (or space) | The arm goes limp. |
 | Base / Head … Flip | Reverses J1 or J4, live. Saved in `follow_settings.json`. |
 | Where it faces ◀ ▶ | Fine-tunes where the base points at you. Saved in the browser. |
-| Moves 1 / 2 / 3 | 1: base only. 2: + head tilt. 3: + mood poses (bunny, nap), which need the direction check for J2–J4. |
+| Moves 1–5 | 1: base only. 2: + head tilt. 3: + mood poses (bunny, nap). 4: follow my hand (IK). 5: drag the arm. 3–5 need the direction check for J2–J4. |
+| Moves 4: follow my hand | The head follows your hand, the same way you move it: left/right turns the base, up/down raises and lowers the head, a bigger hand (closer to the camera) reaches toward you. It moves inside a small box around the Moves 4 default pose (3 cm each way, 2 cm up, base ±20°), and the head stays level, facing you. With no hand for 1 s it goes back to the middle. |
+| Two hands | Moves 4 follows one hand. It picks the biggest (closest) hand when one first appears, then keeps the hand nearest where that one just was, whatever order the tracker lists them in. It picks again only after the followed hand has been gone for 0.5 s. The followed hand is drawn green and labelled "following"; others are grey. |
+| Hand follow × | Moves 4: 1, 1.5, 2, 2.5 or 3 times the box and the base turn (up to ±60°). The arm still stops at the edge of the safe area. Saved in the browser. |
+| Moves 5: drag the arm | Drag the blue dots in the side view (reach and height) and the top view (base). Green shows where the arm really is, read from the servos. "Use this pose as the Moves 4 default" saves it (only if the whole box around it is safe); "Reset Moves 4 default" goes back to 109 mm out, 264 mm up (shoulder −3°, elbow 68°, forearm 65° from vertical). |
 | Direction check | Per joint: moves to 2048, then 2200 (about 13°); you click which way it went. |
-| Hand signs | Thumbs-up: happy move (base wiggles ±10° twice while the head nods). Middle finger: angry move (head back, a short shake, then turned a little away). |
-| Keys | c calibrate the camera, m mirror, w pretend wave, 1 / 2 pretend thumbs-up / middle finger. |
+| Hand signs | Any hand. Thumbs-up: happy move, about 1.2 s (base wiggles ±10° twice while the head nods). Middle finger: angry move (head back 20° and a short shake for 1.2 s, then turned 25° away, head down, while the mood lasts). |
+| Keys | c calibrate the camera, m mirror, w pretend wave, 1 / 2 pretend thumbs-up / middle finger, h (Moves 4) your hand's distance now is the middle. |
 | Connect T-Display | Optional eyes on a LilyGO T-Display-S3 running `follow/TrackEyes/` (Arduino, TFT_eSPI). |
 
 **Safety in the follow worker** (`_follow` in `arm_doctor.py`)
-- 40% torque limit, speed 400, acceleration 20.
+- 40% torque limit, speed 400, acceleration 20. Exception: while a happy or angry move plays, the base and wrist (J1, J4) run at speed 800, acceleration 50, and go back to 400 / 20 when it ends.
 - Every goal is clamped to the safe ranges. J1 stays within `J1_SAFE` = 1707–4038, measured by hand.
 - Jumps of more than 1500 steps are refused.
 - Goals go out as one SYNC WRITE broadcast. Servos don't reply to a broadcast; unread replies to single writes used to corrupt the next position reading.
 - Watchdog: no frame for 1 s, it holds still; for 10 s, it goes back to the start pose and stops, torque on. Chrome pauses background tabs, so keep the Follow tab in front.
 - At 60 °C it goes back to the start pose and stops.
 - A joint whose direction isn't set: J2 and J3 stay at 2048, and J4 moves at most ±15°.
+- Moves 4 and 5 (on the page): every IK target keeps the elbow at least 17 cm and the wrist at least 19 cm above the desk, the elbow folded at most 125°, the arm not fully stretched, and every joint 80 steps (7°) inside its safe range. A target outside that stops at the last safe point on the way.
 
 **Settings**
 - `J1_FRONT` = 3091 in `arm_doctor.py`: the base position that faces the person at the laptop on the build desk. `follow_settings.json` can override it (`j1_front`) and the J1 range (`j1_range`).
-- `follow_settings.json` → `sign`: which way each joint turns, set with the direction check and the Flip buttons.
+- `follow_settings.json` → `sign`: which way each joint turns, set with the direction check and the Flip buttons. On the build arm: J1 −1, J2 −1, J3 +1, J4 −1.
+- Saved in the browser (localStorage): Where it faces, Moves, Hand follow ×, the Moves 4 default, mirror and the camera calibration.
 
 ## Control interface (for new code)
 

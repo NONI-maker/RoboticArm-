@@ -17,7 +17,7 @@ A 3D-printed desk robot arm with a screen face. Four Feetech STS3215 bus servos 
 | Arm (J1–J4) | Built and moving on the first base print (safe ranges recorded). Base v10 / lid v11 is the reprint that fixes the cracks and loose corners of that print. |
 | Calibration | J2–J4 safe ranges measured. J1 measured by hand (1707–4038); `desk_arm_calibration.json` still needs a J1 re-sweep. Joint directions set with the Follow page (`software/follow_settings.json`). |
 | Head | Two designs; Plate G prints both to choose from (A is the default in the model). **No head firmware yet.** |
-| Person following | Working (branch `cameracontrol`): the Follow page in Arm Doctor uses the laptop webcam. The base follows your face; a thumbs-up and a middle finger play moves. Head tilt and the mood poses aren't tried on the real arm yet. |
+| Person following | Working (branch `cameracontrol`): the Follow page in Arm Doctor uses the laptop webcam. The base follows your face; a thumbs-up and a middle finger play moves. Moves 4 follows your hand with IK (one hand, even when two are in view), and Moves 5 lets you drag the arm on screen. Head tilt and the mood poses aren't tried on the real arm yet. |
 
 Full list: [docs/known-issues.md](docs/known-issues.md).
 

@@ -45,11 +45,28 @@ const BUNNY = { q1: 0, q2: -80, q3: 105, q4: -26 };   // mood pose: sitting up l
 const NAP = { q2: -50, q3: 140, q4: -75 };            // mood pose: head bowed, still facing forward
 const SERVO_ZERO = { q1: 0, q2: 0, q3: 0, q4: 0 };    // joint angle at servo position 2048
 const SERVO_SIGN = { q1: 1, q2: 1, q3: 1, q4: 1 };    // which way each servo turns for "+": the direction check sets it
-const STAGES = ['', 'base only', '+ head tilt', '+ mood poses'];   // how much of the arm follows (start with 1)
+const STAGES = ['', 'base only', '+ head tilt', '+ mood poses', 'follow my hand (IK)', 'drag the arm'];   // how much of the arm follows (start with 1)
+
+// Moves 4, inverse kinematics: the arm's head follows your hand (up/down, left/right, and front/back from how big
+// your hand looks). Wrist point = r mm out from the base axis, z mm up from the desk.
+const IK_W0_DEFAULT = [109, 264];   // mm: the middle of the box: shoulder -3 deg, elbow 68 deg, forearm 65 deg from vertical
+                                    //    (Moves 5 can set another one: IK.w0, saved in the browser)
+const IK_BOX = 30;            // mm each way: down, front and back (start small)
+const IK_BOX_UP = 20;         // mm up: less, because the arm is nearly stretched up there (shoulder 112 up, links 110 + 100)
+const IK_YAW = 20;            // deg each way, left/right
+const IK_NEAR = 1.5;          // your hand looking this much bigger than when first seen = all the way toward you
+const IK_UP = 2.5;            // how fast up/down fills the box: from the middle of the picture to 40% up = top of the box
+const IK_GAINS = [1, 1.5, 2, 2.5, 3];   // Hand follow x: scales how far the arm moves for the same hand movement (and the box)
+const IK = { gain: 1, size0: 0, seen: -9, lock: null, lockHand: null,   // lock: the followed hand's centre (0..1) when there are two
+            r: IK_W0_DEFAULT[0], z: IK_W0_DEFAULT[1], yaw: 0, w0: [...IK_W0_DEFAULT] };
+const MAN = { r: IK_W0_DEFAULT[0], z: IK_W0_DEFAULT[1], yaw: 0, drag: '' };   // Moves 5: where you dragged the arm
+const SIDE = { x0: 670, y0: 10, w: 500, h: 330 }, TOP = { x0: 670, y0: 350, w: 500, h: 280 };   // the two arm views
 
 // hand-sign moves (on top of following)
-const HAPPY_MOVE = 2.4;       // s: the base wiggles about +-10 deg twice while the head nods
-const ANGRY_SHAKE = 1.0;      // s: the head tips back with a short shake, then the arm stays turned a little away
+const HAPPY_MOVE = 1.2;       // s: the base wiggles about +-10 deg twice while the head nods (Arm Doctor speeds the
+                              //    base and wrist up just for this, then back to the safe speed)
+const ANGRY_SHAKE = 1.2;      // s: the head snaps back and the base shakes "no" twice (sped up like the happy dance),
+                              //    then the arm sulks: turned away, head down, while the angry mood lasts
 
 // the real arm, when this page is served by Arm Doctor
 const SERVER = location.port === '8765';
@@ -67,7 +84,8 @@ let settings = {};
 const M = newMoods();
 const A = newArm();
 const S = { port: null, writer: null, busy: false, ok: false, err: '', lastSend: 0 };
-const ARM = { port: '', on: false, busy: false, reply: null, err: '', lastSend: 0, sign: {}, locked: false, startedAt: 0 };
+const ARM = { port: '', on: false, busy: false, reply: null, err: '', lastSend: 0, sign: {}, locked: false, startedAt: 0,
+              front: 3091, limits: {}, idle: null, idleT: 0, polling: false };   // idle: servo readings while not following
 
 function preload() {
   faceMesh = ml5.faceMesh({ maxFaces: 1, refineLandmarks: false, flipped: true });
@@ -90,7 +108,10 @@ function setup() {
   try { settings = JSON.parse(localStorage.getItem('deskArmBrain') || '{}'); } catch (e) { settings = {}; }
   M.mirror = !!settings.mirror;
   if (settings.calibration) A.cal = settings.calibration;
-  A.stage = [1, 2, 3].includes(settings.stage) ? settings.stage : 1;
+  A.stage = [1, 2, 3, 4, 5].includes(settings.stage) ? settings.stage : 1;
+  if (Array.isArray(settings.ikW0) && settings.ikW0.length === 2) IK.w0 = settings.ikW0.map(Number);
+  if (IK_GAINS.includes(settings.ikGain)) IK.gain = settings.ikGain;
+  Object.assign(MAN, { r: IK.w0[0], z: IK.w0[1] });
   A.face = typeof settings.faceOffset === 'number' ? settings.faceOffset : 0;   // fine-tuning around "facing you"
   const bar = createDiv('').class('bar');
   const b1 = createButton('Connect T-Display'); b1.parent(bar); b1.mousePressed(connectScreen);
@@ -113,6 +134,8 @@ function draw() {
   moodsReading(M, reading, now);
   if (reading.sign) signMood(M, reading.sign, now);
   moodsTick(M, now);
+  if (A.stage === 4) handTarget(now);
+  if (SERVER && !ARM.on && now - ARM.idleT > 0.5) { ARM.idleT = now; pollIdle(); }   // the real arm, while not following
   armUpdate(A, reading, M, now, dt);
   if (SERVER && ARM.on && now - ARM.lastSend >= 1 / ARM_HZ) { ARM.lastSend = now; armSend(); }
   if (now - S.lastSend > 1 / 15) {                 // about 15 lines a second
@@ -323,23 +346,27 @@ function armUpdate(A, r, M, now, dt) {
     if (Math.abs(want[0] - A.track[0]) > DEADBAND || Math.abs(want[1] - A.track[1]) > DEADBAND) A.track = want;
   }
   // stage 1: only the base follows you, the rest stays upright; 2: the head tilts too; 3: mood poses (bunny / nap)
-  const pose = A.stage >= 3 ? (M.mood === 'asleep' ? NAP : BUNNY) : UPRIGHT, since = now - M.since;
-  const tilt = A.stage >= 2 && M.mood !== 'asleep' ? A.track[1] : 0;
-  const g = { q1: A.track[0] + A.face, q2: pose.q2, q3: pose.q3, q4: pose.q4 - tilt };   // A.face: "Where it faces"
+  // stage 4: the head follows your hand (inverse kinematics), upright
+  const pose = A.stage === 3 ? (M.mood === 'asleep' ? NAP : BUNNY) : UPRIGHT, since = now - M.since;
+  const tilt = (A.stage === 2 || A.stage === 3) && M.mood !== 'asleep' ? A.track[1] : 0;
+  let g = { q1: A.track[0] + A.face, q2: pose.q2, q3: pose.q3, q4: pose.q4 - tilt };
+  if (A.stage === 4) { const [sr, sz] = safeToward(IK.w0, [IK.r, IK.z]); const k = solveIK(sr, sz); g = { q1: IK.yaw + A.face, q2: k.q2, q3: k.q3, q4: -(k.q2 + k.q3) }; }   // A.face: "Where it faces"
   if (A.stage >= 2 && M.mood === 'surprised' && since < 0.8) g.q4 -= 6;                 // head pops up
   if (A.stage >= 2 && M.mood === 'sleepy') g.q4 += 10;                                  // drooping
-  if (A.stage < 3 && M.mood === 'asleep') g.q4 += 15;                                   // a small bow (stage 3 naps)
-  if (M.mood === 'happy' && since < HAPPY_MOVE) {             // happy move (thumbs up, or a wave)
-    g.q1 += 10 * tri(since / 1.2);                            // side to side twice, about 33 deg/s
-    g.q4 += 6 * (0.5 - 0.5 * Math.cos(TWO_PI * since / 0.8)); // three little nods
+  if (A.stage !== 3 && M.mood === 'asleep') g.q4 += 15;                                 // a small bow (stage 3 naps)
+  A.dancing = (M.mood === 'happy' && since < HAPPY_MOVE) || (M.mood === 'angry' && since < ANGRY_SHAKE);
+  if (A.dancing) {                                            // happy move (thumbs up, or a wave)
+    g.q1 += 10 * tri(since / 0.6);                            // side to side twice, about 67 deg/s
+    g.q4 += 6 * (0.5 - 0.5 * Math.cos(TWO_PI * since / 0.4)); // three quick nods
   }
   if (M.mood === 'angry') {                                   // angry move (middle finger, or sitting too long)
-    if (since < ANGRY_SHAKE) { g.q4 -= 12; g.q1 += 4 * tri(since / 0.5); }      // head back, a short shake
-    else { g.q4 -= 6; g.q1 += A.track[0] >= 0 ? -20 : 20; }                     // then turned a little away
+    if (since < ANGRY_SHAKE) { g.q4 -= 20; g.q1 += 10 * tri(since / 0.6); }     // head snaps back, shakes "no" twice
+    else { g.q4 += 10; g.q1 += (A.stage === 4 ? IK.yaw : A.track[0]) >= 0 ? -25 : 25; }   // then sulks: turned away, head down
   }
+  if (A.stage === 5) { const k = solveIK(MAN.r, MAN.z); g = { q1: MAN.yaw, q2: k.q2, q3: k.q3, q4: -(k.q2 + k.q3) }; A.dancing = false; }
   g.q1 = constrain(g.q1, -J1_RANGE - 5, J1_RANGE + 5);
   for (const [k, spd] of [['q1', SPEED_J1], ['q4', SPEED_J4], ['q2', SPEED_POSE], ['q3', SPEED_POSE]]) {
-    const step = spd * dt;
+    const step = spd * dt * (A.dancing && (k === 'q1' || k === 'q4') ? 2.5 : 1);   // the dance may go faster
     A.q[k] += constrain(g[k] - A.q[k], -step, step);
   }
 }
@@ -351,11 +378,139 @@ function armLine(sv) {                                        // the status line
     const hot = Object.values(d.temp || {}), t = hot.length ? `   ${Math.max(...hot)} °C` : '';
     const ref = d.refused ? `   (${d.refused} jumps refused)` : '';
     const held = A.stage >= 3 && !(signed(2) && signed(3)) ? '   (shoulder + elbow stay upright until the direction check)' : '';
-    return `arm: ${d.msg || 'starting…'}   sent ${nums(d.sent)}   now ${nums(d.pos)}${t}${ref}${held}`;
+    const ik = A.stage === 4 ? `   hand target: ${Math.round(IK.r)} mm out, ${Math.round(IK.z)} mm up, ${IK.yaw.toFixed(0)}°  (×${IK.gain})`
+             : A.stage === 5 ? `   dragged to: ${Math.round(MAN.r)} mm out, ${Math.round(MAN.z)} mm up, base ${MAN.yaw.toFixed(0)}°` : '';
+    return `arm: ${d.msg || 'starting…'}   sent ${nums(d.sent)}   now ${nums(d.pos)}${t}${ref}${held}${ik}`;
   }
   if (ARM.on) return 'arm: starting…';
   if (ARM.err) return 'arm: ' + ARM.err;
   return `arm: not following. Press "Start following"   [moves ${A.stage}: ${STAGES[A.stage]}]`;
+}
+
+function solveIK(r, z) {          // wrist point (mm out, mm up) -> shoulder q2 and elbow q3 (deg), elbow bent toward the front
+  const dx = r - J2_AT[0], dz = z - J2_AT[1];
+  const D = constrain(Math.hypot(dx, dz), Math.abs(L1 - L2) + 20, L1 + L2 - 15);   // never fully stretched or folded
+  const q3 = Math.acos(constrain((D * D - L1 * L1 - L2 * L2) / (2 * L1 * L2), -1, 1));
+  const q2 = Math.atan2(dx, dz) - Math.acos(constrain((L1 * L1 + D * D - L2 * L2) / (2 * L1 * D), -1, 1));
+  return { q2: q2 * 180 / Math.PI, q3: q3 * 180 / Math.PI };
+}
+
+function jointsSafe(k) {          // IK angles -> inside every servo's safe range, elbow and wrist well above the desk
+  const q = { 2: k.q2, 3: k.q3, 4: -(k.q2 + k.q3) }, rad = Math.PI / 180;
+  const ez = J2_AT[1] + L1 * Math.cos(k.q2 * rad), wz = ez + L2 * Math.cos((k.q2 + k.q3) * rad);
+  if (ez < 170 || wz < 190 || k.q3 > 125) return false;      // elbow folded at most 125 deg, wrist at least 19 cm up
+  for (const i of [2, 3, 4]) {
+    const p = 2048 + (signed(i) ? ARM.sign[i] : 1) * q[i] * 4096 / 360, L = ARM.limits[i];
+    if (L && (p < L[0] + 80 || p > L[1] - 80)) return false;  // and 80 steps (7 deg) inside every safe range
+  }
+  return true;
+}
+
+function ikSafe(r, z) {           // a wrist point you may drag to: in reach (not fully stretched) and jointsSafe
+  return Math.hypot(r - J2_AT[0], z - J2_AT[1]) <= L1 + L2 - 15 && jointsSafe(solveIK(r, z));
+}
+
+function safeToward(from, to) {  // the farthest safe point on the way from 'from' (safe) to 'to'
+  if (ikSafe(to[0], to[1])) return to;
+  if (!ikSafe(from[0], from[1])) return from;
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 12; i++) { const t = (lo + hi) / 2; if (ikSafe(from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t)) lo = t; else hi = t; }
+  return [from[0] + (to[0] - from[0]) * lo, from[1] + (to[1] - from[1]) * lo];
+}
+
+function boxSafe(w0) {            // the whole Moves 4 box around w0 stays safe
+  for (const dr of [-IK_BOX, 0, IK_BOX]) for (const dz of [-IK_BOX, 0, IK_BOX_UP]) if (!jointsSafe(solveIK(w0[0] + dr, w0[1] + dz))) return false;
+  return true;
+}
+
+function realQ() {                // the arm's real joint angles (deg), from the servos' own readings
+  const pos = ARM.on && ARM.reply ? ARM.reply.pos : ARM.idle;
+  if (!pos) return null;
+  const zero = { 1: ARM.front, 2: 2048, 3: 2048, 4: 2048 }, q = {};
+  for (const i of [1, 2, 3, 4]) { if (pos[i] == null) return null; q['q' + i] = (pos[i] - zero[i]) / (4096 / 360) * (signed(i) ? ARM.sign[i] : 1); }
+  return q;
+}
+
+async function pollIdle() {       // read the servos (no movement) while not following
+  if (ARM.polling) return;
+  ARM.polling = true;
+  try {
+    if (await armPort()) {
+      const d = await api('status');
+      if (d.rows) { const p = {}; for (const [k, v] of Object.entries(d.rows)) if (v) p[k] = v.pos; ARM.idle = p; }
+    }
+  } catch (e) { }
+  ARM.polling = false;
+}
+
+// Moves 5: drag the blue dot in the side view (up / down, toward you / away) or in the top view (turn the base)
+const inBox = (b, x, y) => x >= b.x0 && x <= b.x0 + b.w && y >= b.y0 && y <= b.y0 + b.h;
+function mousePressed() {
+  if (!SERVER || A.stage !== 5) return;
+  if (inBox(SIDE, mouseX, mouseY)) MAN.drag = 'side'; else if (inBox(TOP, mouseX, mouseY)) MAN.drag = 'top'; else return;
+  manualDrag(); return false;
+}
+function mouseDragged() { if (MAN.drag) { manualDrag(); return false; } }
+function mouseReleased() { MAN.drag = ''; }
+function manualDrag() {
+  if (MAN.drag === 'side') {
+    const s = 0.66, ox = SIDE.x0 + SIDE.w / 2 + 20, oy = SIDE.y0 + SIDE.h - 34;
+    const r = constrain((mouseX - ox) / s, 20, 175), z = constrain((oy - mouseY) / s, 190, 320);
+    if (ikSafe(r, z)) { MAN.r = r; MAN.z = z; }                // outside the safe area the dot stays at its last safe spot
+  } else if (MAN.drag === 'top') {
+    const cx = TOP.x0 + TOP.w / 2, cy = TOP.y0 + 72;
+    MAN.yaw = constrain(Math.atan2(mouseX - cx, mouseY - cy) * 180 / Math.PI, -60, 60);
+  }
+}
+
+function useAsDefault(msg) {     // Moves 5's pose becomes the middle of Moves 4's box
+  const w0 = [Math.round(MAN.r), Math.round(MAN.z)];
+  if (!boxSafe(w0)) { msg.html('Not saved: the Moves 4 box around this pose would leave the safe range. Try a pose nearer the middle.'); return; }
+  IK.w0 = w0; settings.ikW0 = w0; saveSettings();
+  msg.html(`Moves 4 default set: ${w0[0]} mm out, ${w0[1]} mm up.`);
+}
+
+function handBox(h) {             // a hand's centre (0..1 of the picture) and size (px)
+  const xs = h.keypoints.map(p => p.x), ys = h.keypoints.map(p => p.y);
+  return { cx: (Math.min(...xs) + Math.max(...xs)) / 2 / video.width, cy: (Math.min(...ys) + Math.max(...ys)) / 2 / video.height,
+           size: Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) };
+}
+
+function pickHand(now) {          // two hands in view: keep following the same one
+  const all = hands.filter(h => h.keypoints && h.keypoints.length === 21).map(h => ({ h, ...handBox(h) }));
+  if (!all.length) return null;
+  let pick = null;
+  if (IK.lock && now - IK.seen < 0.5) {                     // the hand nearest where the followed one just was
+    pick = all.reduce((a, b) => Math.hypot(a.cx - IK.lock[0], a.cy - IK.lock[1]) <= Math.hypot(b.cx - IK.lock[0], b.cy - IK.lock[1]) ? a : b);
+    if (Math.hypot(pick.cx - IK.lock[0], pick.cy - IK.lock[1]) > 0.25) pick = null;   // jumped too far: not the same hand
+  }
+  if (!pick) {                                              // first sight, or lost it: the biggest (closest) hand
+    if (IK.lock && now - IK.seen < 0.5) return null;        // the followed hand blinked out: wait for it a moment
+    pick = all.reduce((a, b) => (a.size >= b.size ? a : b));
+    IK.size0 = 0;                                           // a new hand: its distance now is the middle
+  }
+  IK.lock = [pick.cx, pick.cy];
+  return pick;
+}
+
+function handTarget(now) {        // your hand -> where the arm's head should go (inside the small box)
+  const ph = pickHand(now);
+  IK.lockHand = ph ? ph.h : null;
+  let want = null;
+  if (ph) {
+    const { cx, cy, size } = ph;
+    if (!IK.size0 || now - IK.seen > 3) IK.size0 = size;     // first sight (or back after a while): this is the middle distance
+    IK.seen = now;
+    const fx = M.mirror ? 1000 - cx * 1000 : cx * 1000;
+    const G = IK.gain, maxYaw = Math.min(IK_YAW * G, 60);
+    const yaw = constrain((bearing(A, fx, cy * 1000)[0] - A.cal[0]) * G, -maxYaw, maxYaw);   // same way as the face follow
+    const up = constrain((0.5 - cy) * IK_UP, -1, 1);                               // high in the picture = up
+    const near = constrain(Math.log(size / IK.size0) / Math.log(IK_NEAR), -1, 1);   // bigger = closer = reach toward you
+    want = { yaw, r: IK.w0[0] + near * IK_BOX * G, z: IK.w0[1] + up * (up > 0 ? IK_BOX_UP : IK_BOX) * G };
+  } else if (now - IK.seen > 1) want = { yaw: 0, r: IK.w0[0], z: IK.w0[1] };      // no hand for 1 s: back to the middle
+  if (!want) return;
+  const k = 0.2;                                                                     // smooth out the jitter
+  IK.yaw += (want.yaw - IK.yaw) * k; IK.r += (want.r - IK.r) * k; IK.z += (want.z - IK.z) * k;
 }
 
 function signed(i) { return ARM.sign[i] === 1 || ARM.sign[i] === -1; }
@@ -397,6 +552,7 @@ async function loadSigns() {
   try {
     const d = await api('follow_settings');
     ARM.sign = d.sign || {};
+    ARM.front = d.front || 3091; ARM.limits = d.limits || {};
     for (const i of [1, 2, 3, 4]) SERVO_SIGN['q' + i] = ARM.sign[i] === -1 ? -1 : 1;
     DIR.refresh();
   } catch (e) { ARM.err = "Arm Doctor isn't answering"; }
@@ -440,7 +596,7 @@ function armSend() {
   ARM.busy = true;
   const q = {};
   for (const k of ['q1', 'q2', 'q3', 'q4']) q[k] = Math.round(A.q[k] * 100) / 100;
-  api('follow_frame', { q, mood: M.mood })
+  api('follow_frame', { q, mood: M.mood, fast: !!A.dancing })
     .then(d => {
       ARM.reply = d;
       if (!d.following && clock() - ARM.startedAt > 1.5) { ARM.on = false; ARM.err = d.error || d.msg || 'Stopped'; }
@@ -466,11 +622,11 @@ function armControls() {
   const f1 = createButton('Base turns away from you? Flip'); f1.parent(bar); f1.mousePressed(() => flip(1));
   const f4 = createButton('Head nods the wrong way? Flip'); f4.parent(bar); f4.mousePressed(() => flip(4));
   createSpan('&nbsp; Moves:').parent(bar);
-  for (const n of [1, 2, 3]) {
+  for (const n of [1, 2, 3, 4, 5]) {
     const l = createElement('label'); l.parent(bar);
     const r = createElement('input'); r.attribute('type', 'radio'); r.attribute('name', 'stage'); r.parent(l);
     if (A.stage === n) r.attribute('checked', '');
-    r.elt.onchange = () => { A.stage = n; settings.stage = n; saveSettings(); };
+    r.elt.onchange = () => { A.stage = n; settings.stage = n; saveSettings(); if (n === 5) Object.assign(MAN, { r: IK.w0[0], z: IK.w0[1], yaw: 0 }); };
     l.elt.append(` ${n} ${STAGES[n]}`);
   }
   // where the base faces: shifts the direction it treats as "facing you" (live while it follows; remembered)
@@ -485,6 +641,21 @@ function armControls() {
   const fr = createButton('Reset'); fr.parent(fbar); fr.mousePressed(() => nudge(-A.face));
   createSpan('◀ ▶ = your left / right as you face the arm. Nudge while it follows until it points at you.').class('muted').parent(fbar);
   showFace();
+  const gbar = createDiv('').class('bar');
+  createElement('b', 'Moves 4, hand follow ×').parent(gbar);
+  const gsel = createSelect(); gsel.parent(gbar);
+  for (const g of IK_GAINS) gsel.option(`${g}: ${IK_BOX * g / 10} cm, base ${Math.min(IK_YAW * g, 60)}°`, g);
+  gsel.selected(String(IK.gain));
+  gsel.changed(() => { IK.gain = Number(gsel.value()); settings.ikGain = IK.gain; saveSettings(); });
+  createSpan('How far the arm moves for the same hand movement. Bigger moves stay inside the safe area (the arm stops at the edge).').class('muted').parent(gbar);
+  const mbar = createDiv('').class('bar');
+  createElement('b', 'Moves 5:').parent(mbar);
+  const mmsg = createSpan('');
+  const use = createButton('Use this pose as the Moves 4 default'); use.parent(mbar); use.mousePressed(() => useAsDefault(mmsg));
+  const rst = createButton('Reset Moves 4 default'); rst.parent(mbar);
+  rst.mousePressed(() => { IK.w0 = [...IK_W0_DEFAULT]; delete settings.ikW0; saveSettings(); mmsg.html(`Moves 4 default back to ${IK.w0[0]} mm out, ${IK.w0[1]} mm up.`); });
+  mmsg.class('muted'); mmsg.parent(mbar);
+  createSpan('Drag the blue dots in the side and top views. Green = where the arm really is.').class('muted').parent(mbar);
   const p = createDiv('').class('panel');
   createElement('h3', 'Direction check: only needed for Moves 3 (the bunny and nap poses)').parent(p);
   createDiv("Following and the hand-sign moves work without it: if the base or head goes the wrong way, use Flip above. " +
@@ -619,6 +790,7 @@ function keyAct(k) {
   if (k === 'w') fakeUntil = now + 1.9;
   if (k === 's') { M.sitSince = now - SIT_LIMIT; M.lastSeen = now; if (M.mood === 'sleepy' || M.mood === 'asleep') setMood(M, 'awake', now); }
   if (k === 'z') skew += 30;                                     // time jumps ahead for everything at once
+  if (k === 'h') IK.size0 = 0;                                   // Moves 4: your hand's distance now = the middle
   if (k === '1' || k === '2') { SIGN.fake = k === '1' ? 'thumbs up' : 'middle finger'; SIGN.fakeUntil = now + 1.5; }
   if (k === 'c' && reading && reading.fx >= 0) {
     const fx = M.mirror ? 1000 - reading.fx : reading.fx;
@@ -649,8 +821,10 @@ function drawAll(now) {
   for (const h of hands) {                                       // your hands: the bones, and which sign they make
     const p = h.keypoints.map(q => [10 + constrain(q.x / video.width * 640, 0, 640), 10 + constrain(q.y / video.height * 480, 0, 480)]);
     const lit = handSign(h).sign;
-    stroke(lit ? color(...RED) : color(90, 170, 255)); strokeWeight(lit ? 4 : 2);
+    const ik = A.stage === 4, led = ik && h === IK.lockHand;    // Moves 4: the hand the arm follows; any other hand is greyed out
+    stroke(lit ? color(...RED) : led ? color(60, 210, 60) : ik ? color(150) : color(90, 170, 255)); strokeWeight(lit || led ? 4 : 2);
     for (const [a, b] of handLinks) line(...p[a], ...p[b]);
+    if (led && !lit) { noStroke(); fill(60, 210, 60); textSize(16); textStyle(BOLD); text('following', p[0][0] - 35, Math.min(p[0][1] + 28, 484)); textStyle(NORMAL); }
     if (lit) { noStroke(); fill(...RED); textSize(20); textStyle(BOLD); text(lit, p[0][0] - 40, Math.min(p[0][1] + 30, 484)); textStyle(NORMAL); }
   }
   drawSide(670, 10, 500, 330);
@@ -666,7 +840,7 @@ function drawAll(now) {
   text(armLine(sv), 14, 568);
   textStyle(NORMAL); fill(SOFT);
   text(S.ok ? 'T-Display: connected' + (M.mirror ? '     left/right flipped' : '') : 'T-Display: ' + (S.err || 'not connected: click "Connect T-Display" below'), 14, 590);
-  text(SERVER ? 'keys:  c calibrate   m flip   w wave   1 thumbs up   2 middle finger   space TORQUE OFF'
+  text(SERVER ? 'keys:  c calibrate   m flip   w wave   1 thumbs up   2 middle finger   h hand distance   space TORQUE OFF'
               : 'keys:  c calibrate   m flip   w wave   s sat 45 min   z skip 30 s   1 thumbs up   2 middle finger', 14, 612);
 }
 
@@ -686,6 +860,13 @@ function drawSide(x0, y0, w, h) {
   stroke(120); strokeWeight(6); line(ox, oy - 24, Q[1][0], Q[1][1]);
   for (let i = 1; i < 3; i++) { stroke(120); strokeWeight(18); line(...Q[i], ...Q[i + 1]); stroke(250); strokeWeight(14); line(...Q[i], ...Q[i + 1]); }
   noStroke(); fill(INK); for (let i = 1; i < 4; i++) circle(...Q[i], 13);
+  if (A.stage === 4) {                                                            // Moves 4: the box and the hand target
+    noFill(); stroke(90, 170, 255); strokeWeight(1);
+    const G = IK.gain, [sr, sz] = safeToward(IK.w0, [IK.r, IK.z]);
+    rect(ox + (IK.w0[0] - IK_BOX * G) * s, oy - (IK.w0[1] + IK_BOX_UP * G) * s, 2 * IK_BOX * G * s, (IK_BOX + IK_BOX_UP) * G * s);
+    noStroke(); fill(90, 170, 255, 90); circle(ox + IK.r * s, oy - IK.z * s, 9);     // where your hand points
+    fill(90, 170, 255); circle(ox + sr * s, oy - sz * s, 11);                          // where the arm goes (kept safe)
+  }
   // the head: 57 tall, 43 deep, on the end of the wrist, screen facing forward (right).
   // Worked out by hand rather than with translate/rotate: the p5 editor's text output crashes on shapes drawn that way.
   const T = (px, py) => [Q[3][0] + px * Math.cos(a4) - py * Math.sin(a4), Q[3][1] + px * Math.sin(a4) + py * Math.cos(a4)];
@@ -695,6 +876,22 @@ function drawSide(x0, y0, w, h) {
   beginShape(); for (const [px, py] of [[-hw, hy - hh], [hw, hy - hh], [hw, hy + hh], [-hw, hy + hh]]) vertex(...T(px, py)); endShape(CLOSE);
   stroke(...RED); strokeWeight(4); line(...T(21 * s, -(L_HEAD + 8) * s), ...T(21 * s, -(L_HEAD + 48) * s));
   noStroke(); fill(INK); textSize(14); text(M.mood, x0 + 14, y0 + h - 12);
+  const f0 = v => (v >= 0 ? '+' : '') + v.toFixed(0);
+  const rq = realQ();
+  if (rq) {                                                                      // green: where the arm really is
+    const b2 = radians(rq.q2), b3 = b2 + radians(rq.q3), b4 = b3 + radians(rq.q4);
+    const R = [J2_AT, [J2_AT[0] + L1 * Math.sin(b2), J2_AT[1] + L1 * Math.cos(b2)]];
+    R.push([R[1][0] + L2 * Math.sin(b3), R[1][1] + L2 * Math.cos(b3)]);
+    R.push([R[2][0] + (L_HEAD + 56) * Math.sin(b4), R[2][1] + (L_HEAD + 56) * Math.cos(b4)]);   // up to the top of the head
+    const RQ = R.map(p => [ox + p[0] * s, oy - p[1] * s]);
+    stroke(40, 160, 70); strokeWeight(3); for (let i = 0; i < 3; i++) line(...RQ[i], ...RQ[i + 1]);
+    noStroke(); fill(40, 160, 70); for (let i = 0; i < 3; i++) circle(...RQ[i], 7);
+    textSize(11); text(`real: shoulder ${f0(rq.q2)}°  elbow ${f0(rq.q3)}°  wrist ${f0(rq.q4)}°`, x0 + 14, y0 + 40);
+  } else { fill(SOFT); textSize(11); text('real position: no readings yet', x0 + 14, y0 + 40); }
+  if (A.stage === 5) {                                                            // the handle you drag
+    noStroke(); fill(90, 170, 255, MAN.drag === 'side' ? 255 : 190); circle(ox + MAN.r * s, oy - MAN.z * s, 20);
+    fill(SOFT); textSize(11); text(`drag the blue dot: ${Math.round(MAN.r)} mm out, ${Math.round(MAN.z)} mm up`, x0 + 14, y0 + 56);
+  }
 }
 
 function drawTop(x0, y0, w, h, r) {
@@ -706,6 +903,12 @@ function drawTop(x0, y0, w, h, r) {
   const tip = [cx + Math.sin(a) * 110, cy + Math.cos(a) * 110];
   stroke(120); strokeWeight(10); line(cx, cy, ...tip);
   noStroke(); fill(...RED); circle(...tip, 18);
+  const rq = realQ();
+  if (rq) { const b = radians(rq.q1); stroke(40, 160, 70); strokeWeight(3); line(cx, cy, cx + Math.sin(b) * 135, cy + Math.cos(b) * 135); noStroke(); }
+  if (A.stage === 5) {
+    const m = radians(MAN.yaw); fill(90, 170, 255, MAN.drag === 'top' ? 255 : 190); circle(cx + Math.sin(m) * 150, cy + Math.cos(m) * 150, 20);
+    fill(SOFT); textSize(11); text(`drag the blue dot to turn the base: ${MAN.yaw.toFixed(0)}°`, x0 + 14, y0 + 40);
+  }
   fill(SOFT); textSize(12); textAlign(CENTER); text('you and the laptop', cx, y0 + h - 12); textAlign(LEFT);
   if (r.fx >= 0) {
     const fx = M.mirror ? 1000 - r.fx : r.fx;

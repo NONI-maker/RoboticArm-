@@ -21,6 +21,8 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 - [x] Where the laptop sits: the base faces the person at the laptop at J1 = 3091 (`J1_FRONT` in `arm_doctor.py`) on the build desk.
 - [x] Follow loop: the Follow page (`software/follow/`) finds your face with the webcam, and Arm Doctor drives J1 with the safety checks in [software.md](software.md).
 - [ ] Try Moves 2 (head tilt) and Moves 3 (bunny / nap poses on J2–J3) on the real arm.
+- [x] Moves 4 (follow my hand, IK) and Moves 5 (drag the arm) run on the real arm; J4 direction fixed to −1.
+- [ ] On the real arm: the faster happy move, the angry move, Hand follow × above 1, and two hands in view.
 - [ ] Head screen: send the eye messages through Arm Doctor (USB now, the head's Wi-Fi later) instead of from the browser.
 
 ## Simulation (idea)

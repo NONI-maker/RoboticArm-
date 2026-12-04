@@ -452,7 +452,8 @@ STEPS_PER_DEG = 4096 / 360
 J1_SAFE = (1707, 4038)        # the base's safe travel, measured by hand (Jin, Dec 4); follow_settings.json "j1_range" overrides
 J1_FRONT = 3091               # base position that faces the person at the laptop; follow_settings.json "j1_front" overrides
 FOLLOW_HZ, HOLD_AFTER, PARK_AFTER, HOT_C = 20, 1.0, 10.0, 60
-F = {"target": {}, "t": 0.0, "end": False, "sent": {}, "temp": {}, "refused": 0, "sign": {}}
+FAST_JOINTS, FAST_SPEED, FAST_ACC = (1, 4), 800, 50   # base + wrist, only while the page asks (the happy dance, ~1.2 s)
+F = {"target": {}, "t": 0.0, "end": False, "sent": {}, "temp": {}, "refused": 0, "sign": {}, "fast": False}
 GUESS_J4 = 15                 # deg: until the wrist's direction is checked, it only nods this far
 
 
@@ -504,6 +505,8 @@ def _read_safe(b):
 def _glide(b, goals, what):
     """Send every joint to its goal at the slow speed and wait until it's there (8 s at most)."""
     W["msg"] = what
+    for i in FAST_JOINTS:                                       # in case the happy dance had sped them up
+        b.w(i, ADDR_ACC, SLOW_ACC); b.w(i, ADDR_SPEED, SLOW_SPEED, 2)
     for i, p in goals.items(): b.w(i, ADDR_GOAL, p, 2)
     t = time.time()
     while time.time() - t < 8:
@@ -536,6 +539,7 @@ def _follow(b, limit_pct=40):
     W["msg"] = "Following"
     last_read = last_temp = 0.0
     bad = 0                                                     # readings in a row that came back garbled
+    fast = False                                                # base + wrist at FAST_SPEED right now?
     while not W["stop"].is_set():
         t0 = time.time()
         if F["end"]:
@@ -557,6 +561,12 @@ def _follow(b, limit_pct=40):
                 if abs(p - sent[i]) > 1500: F["refused"] += 1; continue    # same rule as playback
                 if p != sent[i]: out[i] = p
             _send_goals(b, out); sent.update(out)
+        want_fast = F["fast"] and age <= HOLD_AFTER
+        if want_fast != fast:                                   # the dance starts or ends: base + wrist speed up / back
+            for i in FAST_JOINTS:
+                b.w(i, ADDR_ACC, FAST_ACC if want_fast else SLOW_ACC)
+                b.w(i, ADDR_SPEED, FAST_SPEED if want_fast else SLOW_SPEED, 2)
+            fast = want_fast
         if t0 - last_read > 0.25:
             pos = _read_safe(b); last_read = t0
             if pos is None:
@@ -588,7 +598,7 @@ def adapter_port():
 def act_follow_start(q):
     port = q.get("port") or adapter_port()
     if not port: raise BusError("Can't find the arm's USB adapter. Check its USB cable.")
-    F.update(target={}, t=time.time(), end=False, sent={}, temp={}, refused=0)
+    F.update(target={}, t=time.time(), end=False, sent={}, temp={}, refused=0, fast=False)
     start_worker("follow", port, _follow, limit_pct=60 if int(q.get("limit", 40)) >= 60 else 40)
     return {"ok": True, "port": port}
 
@@ -598,6 +608,7 @@ def act_follow_frame(q):
     F["target"] = {i: float(t[k]) for i, k in zip(JOINTS, ("q1", "q2", "q3", "q4"))
                    if isinstance(t.get(k), (int, float)) and -180 <= t[k] <= 180}      # also drops NaN
     F["t"] = time.time()
+    F["fast"] = bool(q.get("fast"))
     following = busy() and W["mode"] == "follow"
     return {"following": following, "msg": W["msg"], "error": W["error"], "pos": W["pos"], "sent": F["sent"],
             "temp": F["temp"], "refused": F["refused"]}
