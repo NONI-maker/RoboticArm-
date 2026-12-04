@@ -139,6 +139,8 @@ Conversion once directions are known: `steps = 2048 + sign × degrees × 4096 / 
 
 `recordings/test.csv` is a clean 20 Hz recording (`t,J1,J2,J3,J4` in steps). It's the only one known safe to play.
 
+`recordings/j1rangeandmiddie.csv` is the hand-recorded J1 measurement behind `J1_SAFE` and `J1_FRONT`: it starts facing the laptop (3091) and turns the base to both ends (1708–4036), with J2–J4 upright. It's a record of the measurement, not for playback.
+
 ### Safety checks to keep in any new code
 
 - Start every session with `limit 40`.
