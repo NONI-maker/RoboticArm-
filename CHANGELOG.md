@@ -12,10 +12,11 @@ Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 - Joint directions: `software/follow_settings.json`.
 - Mac launcher: `software/ARM_DOCTOR.command`.
 - Happy move twice as fast (about 1.2 s); the angry move is bigger and easier to see. While a move plays, J1 and J4 run at speed 800 / acceleration 50, then go back to 400 / 20.
-- Moves 4, follow my hand: inverse kinematics moves the head with your hand (left/right, up/down, closer/farther) inside a small safe box, head level. Hand follow × (1–3) scales the box and the base turn.
-- Two hands in view: Moves 4 locks onto one (the closest when it first appears) and keeps it until it's gone for 0.5 s.
-- Moves 5, drag the arm: side and top views with the real arm drawn live (green), blue handles to drag it, and a button to keep the pose as the Moves 4 default. Default is more upright: forearm 65° from vertical.
+- Mode 4, follow my hand: inverse kinematics moves the head with your hand (left/right, up/down, closer/farther) inside a small safe box, head level. Hand follow × (1–3) scales the box and the base turn.
+- Two hands in view: mode 4 locks onto one (the closest when it first appears) and keeps it until it's gone for 0.5 s.
+- Mode 5, drag the arm: side and top views with the real arm drawn live (green), blue handles to drag it, and a button to keep the pose as mode 4's starting pose. Default is more upright: forearm 65° from vertical.
 - J4 direction flipped to −1 after checking on the real arm.
+- Follow page controls tidied: Start / Stop / Torque OFF on their own row, the five modes as cards grouped by what moves the arm (face, hand, you), only the chosen mode's settings shown, and the Flip buttons, direction check and camera buttons folded into Setup and testing. "Moves" is now "mode" on screen.
 
 ## Vb11 (December 2026), current
 

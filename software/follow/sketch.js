@@ -113,11 +113,11 @@ function setup() {
   if (IK_GAINS.includes(settings.ikGain)) IK.gain = settings.ikGain;
   Object.assign(MAN, { r: IK.w0[0], z: IK.w0[1] });
   A.face = typeof settings.faceOffset === 'number' ? settings.faceOffset : 0;   // fine-tuning around "facing you"
-  const bar = createDiv('').class('bar');
-  const b1 = createButton('Connect T-Display'); b1.parent(bar); b1.mousePressed(connectScreen);
-  const b2 = createButton('Calibrate (c)'); b2.parent(bar); b2.mousePressed(() => keyAct('c'));
-  const b3 = createButton('Pretend wave (w)'); b3.parent(bar); b3.mousePressed(() => keyAct('w'));
   if (SERVER) armControls();
+  const bar = SERVER ? DIR.tools : createDiv('').class('bar');           // on the Follow page these sit in "Setup and testing"
+  const b1 = createButton('Connect T-Display'); b1.parent(bar); b1.mousePressed(connectScreen);
+  const b2 = createButton('Calibrate camera (c)'); b2.parent(bar); b2.mousePressed(() => keyAct('c'));
+  const b3 = createButton('Pretend wave (w)'); b3.parent(bar); b3.mousePressed(() => keyAct('w'));
   t0 = millis() / 1000;
   autoConnect();
 }
@@ -384,7 +384,7 @@ function armLine(sv) {                                        // the status line
   }
   if (ARM.on) return 'arm: starting…';
   if (ARM.err) return 'arm: ' + ARM.err;
-  return `arm: not following. Press "Start following"   [moves ${A.stage}: ${STAGES[A.stage]}]`;
+  return `arm: not following. Press "Start following"   [mode ${A.stage}: ${STAGES[A.stage]}]`;
 }
 
 function solveIK(r, z) {          // wrist point (mm out, mm up) -> shoulder q2 and elbow q3 (deg), elbow bent toward the front
@@ -465,9 +465,9 @@ function manualDrag() {
 
 function useAsDefault(msg) {     // Moves 5's pose becomes the middle of Moves 4's box
   const w0 = [Math.round(MAN.r), Math.round(MAN.z)];
-  if (!boxSafe(w0)) { msg.html('Not saved: the Moves 4 box around this pose would leave the safe range. Try a pose nearer the middle.'); return; }
+  if (!boxSafe(w0)) { msg.html('Not saved: the mode 4 box around this pose would leave the safe range. Try a pose nearer the middle.'); return; }
   IK.w0 = w0; settings.ikW0 = w0; saveSettings();
-  msg.html(`Moves 4 default set: ${w0[0]} mm out, ${w0[1]} mm up.`);
+  msg.html(`Mode 4 starting pose set: ${w0[0]} mm out, ${w0[1]} mm up.`);
 }
 
 function handBox(h) {             // a hand's centre (0..1 of the picture) and size (px)
@@ -614,54 +614,117 @@ const DIR_Q = {
   1: ['J1 base', 'Which way did the base turn?', "To the arm's own left", "To the arm's own right"],
 };
 
+// what each mode does, for the mode cards (the moves themselves are in armUpdate)
+const MODE_INFO = [null,
+  { group: 'face', name: 'Base only', desc: 'The base turns to keep facing you. The rest of the arm stays upright.' },
+  { group: 'face', name: '+ Head tilt', desc: 'Also tilts the head up and down to look at you.' },
+  { group: 'face', name: '+ Mood poses', desc: 'Also stands in the bunny pose, and the nap pose when it falls asleep. Needs the direction check.' },
+  { group: 'hand', name: 'Follow my hand', desc: 'The head goes where your hand goes: left, right, up, down, closer, farther.' },
+  { group: 'drag', name: 'Drag the arm', desc: "The camera doesn't move it. You drag it in the side and top views." },
+];
+const MODE_GROUPS = [['face', 'Follows your face', [1, 2, 3]], ['hand', 'Follows your hand', [4]], ['drag', 'You move it', [5]]];
+
 function armControls() {
-  const bar = createDiv('').class('bar');
-  const go = createButton('Start following'); go.parent(bar); go.class('go'); go.mousePressed(startFollow);
-  const st = createButton('Stop (back to facing you)'); st.parent(bar); st.mousePressed(stopFollow);
-  const off = createButton('■ Torque OFF (space)'); off.parent(bar); off.class('stop'); off.mousePressed(torqueOff);
-  const f1 = createButton('Base turns away from you? Flip'); f1.parent(bar); f1.mousePressed(() => flip(1));
-  const f4 = createButton('Head nods the wrong way? Flip'); f4.parent(bar); f4.mousePressed(() => flip(4));
-  createSpan('&nbsp; Moves:').parent(bar);
-  for (const n of [1, 2, 3, 4, 5]) {
-    const l = createElement('label'); l.parent(bar);
-    const r = createElement('input'); r.attribute('type', 'radio'); r.attribute('name', 'stage'); r.parent(l);
-    if (A.stage === n) r.attribute('checked', '');
-    r.elt.onchange = () => { A.stage = n; settings.stage = n; saveSettings(); if (n === 5) Object.assign(MAN, { r: IK.w0[0], z: IK.w0[1], yaw: 0 }); };
-    l.elt.append(` ${n} ${STAGES[n]}`);
+  const el = (tag, cls, parent, html) => { const e = createElement(tag, html || ''); if (cls) e.class(cls); if (parent) e.parent(parent); return e; };
+  const btn = (label, parent, fn, cls) => { const b = createButton(label); b.parent(parent); if (cls) b.class(cls); b.mousePressed(() => { b.elt.blur(); fn(); }); return b; };
+
+  // 1. start / stop
+  const bar = el('div', 'bar main');
+  btn('▶ Start following', bar, startFollow, 'go');
+  btn('Stop (back to facing you)', bar, stopFollow);
+  btn('■ Torque OFF (space)', bar, torqueOff, 'stop');
+
+  // 2. mode: five cards in three groups, then the settings for the chosen mode
+  const box = el('section', 'box');
+  const head = el('div', 'boxhead', box);
+  el('h2', '', head, 'Mode');
+  el('span', 'muted', head, "What moves the arm. You can switch while it's following.");
+  const grid = el('div', 'modes', box);
+  const cards = {};
+  for (const [g, title, ns] of MODE_GROUPS) {
+    const col = el('div', 'group ' + g, grid);
+    el('div', 'glabel', col, title);
+    const row = el('div', 'cards', col);
+    for (const n of ns) {
+      const c = el('button', 'card', row,
+        `<span class="num">${n}</span><span class="name">${MODE_INFO[n].name}</span><span class="desc">${MODE_INFO[n].desc}</span>`);
+      c.mousePressed(() => { c.elt.blur(); pickMode(n); });
+      cards[n] = c;
+    }
   }
+  const opts = el('div', 'opts', box);
+  const optHead = el('h3', '', opts);
+  const optRow = (label, modes) => { const r = el('div', 'opt', opts); el('b', '', r, label); r.modes = modes; return r; };   // shown only in these modes
+  const rows = [];
+
   // where the base faces: shifts the direction it treats as "facing you" (live while it follows; remembered)
-  const fbar = createDiv('').class('bar');
-  createElement('b', 'Where it faces:').parent(fbar);
+  const fbar = optRow('Where it faces', [1, 2, 3, 4]); rows.push(fbar);
   const faceTxt = createSpan('');
   const showFace = () => faceTxt.html(A.face === 0 ? 'centre' : `${Math.abs(A.face)}° to your ${A.face > 0 ? 'right' : 'left'}`);
   const nudge = d => { A.face = constrain(A.face + d, -60, 60); settings.faceOffset = A.face; saveSettings(); showFace(); };
-  for (const [label, d] of [['◀ 10°', -10], ['◀ 2°', -2]]) { const b = createButton(label); b.parent(fbar); b.mousePressed(() => nudge(d)); }
-  faceTxt.parent(fbar); faceTxt.style('min-width', '130px').style('text-align', 'center');
-  for (const [label, d] of [['2° ▶', 2], ['10° ▶', 10]]) { const b = createButton(label); b.parent(fbar); b.mousePressed(() => nudge(d)); }
-  const fr = createButton('Reset'); fr.parent(fbar); fr.mousePressed(() => nudge(-A.face));
-  createSpan('◀ ▶ = your left / right as you face the arm. Nudge while it follows until it points at you.').class('muted').parent(fbar);
+  for (const [label, d] of [['◀ 10°', -10], ['◀ 2°', -2]]) btn(label, fbar, () => nudge(d));
+  faceTxt.parent(fbar); faceTxt.class('val');
+  for (const [label, d] of [['2° ▶', 2], ['10° ▶', 10]]) btn(label, fbar, () => nudge(d));
+  btn('Reset', fbar, () => nudge(-A.face));
+  el('span', 'muted', fbar, 'Your left / right as you face the arm. Nudge while it follows until it points at you.');
   showFace();
-  const gbar = createDiv('').class('bar');
-  createElement('b', 'Moves 4, hand follow ×').parent(gbar);
+
+  const gbar = optRow('Hand follow ×', [4]); rows.push(gbar);
   const gsel = createSelect(); gsel.parent(gbar);
   for (const g of IK_GAINS) gsel.option(`${g}: ${IK_BOX * g / 10} cm, base ${Math.min(IK_YAW * g, 60)}°`, g);
   gsel.selected(String(IK.gain));
   gsel.changed(() => { IK.gain = Number(gsel.value()); settings.ikGain = IK.gain; saveSettings(); });
-  createSpan('How far the arm moves for the same hand movement. Bigger moves stay inside the safe area (the arm stops at the edge).').class('muted').parent(gbar);
-  const mbar = createDiv('').class('bar');
-  createElement('b', 'Moves 5:').parent(mbar);
+  el('span', 'muted', gbar, 'How far the arm moves for the same hand movement. It still stops at the edge of the safe area.');
+
+  const sbar = optRow('Starting pose', [4]); rows.push(sbar);
+  const startTxt = el('span', '', sbar);
+  const showStart = () => startTxt.html(`${IK.w0[0]} mm out, ${IK.w0[1]} mm up. <span class="muted">To change it, drag the arm in mode 5 and save it there. Press h to make your hand's distance now the middle.</span>`);
+
+  const hbar = optRow('How', [5]); rows.push(hbar);
+  el('span', '', hbar, 'Drag the <b class="blue">blue dots</b> in the side view (up, down, toward you, away) and the top view (turn the base). <b class="green">Green</b> is where the arm really is.');
+  const mbar = optRow('Starting pose', [5]); rows.push(mbar);
   const mmsg = createSpan('');
-  const use = createButton('Use this pose as the Moves 4 default'); use.parent(mbar); use.mousePressed(() => useAsDefault(mmsg));
-  const rst = createButton('Reset Moves 4 default'); rst.parent(mbar);
-  rst.mousePressed(() => { IK.w0 = [...IK_W0_DEFAULT]; delete settings.ikW0; saveSettings(); mmsg.html(`Moves 4 default back to ${IK.w0[0]} mm out, ${IK.w0[1]} mm up.`); });
+  btn('Use this pose as the mode 4 starting pose', mbar, () => { useAsDefault(mmsg); showStart(); });
+  btn('Reset mode 4 starting pose', mbar, () => { IK.w0 = [...IK_W0_DEFAULT]; delete settings.ikW0; saveSettings(); showStart(); mmsg.html(`Mode 4 starting pose back to ${IK.w0[0]} mm out, ${IK.w0[1]} mm up.`); });
   mmsg.class('muted'); mmsg.parent(mbar);
-  createSpan('Drag the blue dots in the side and top views. Green = where the arm really is.').class('muted').parent(mbar);
-  const p = createDiv('').class('panel');
-  createElement('h3', 'Direction check: only needed for Moves 3 (the bunny and nap poses)').parent(p);
-  createDiv("Following and the hand-sign moves work without it: if the base or head goes the wrong way, use Flip above. " +
-            "The shoulder and elbow stay upright until they're checked. To check a joint: arm roughly upright, hands clear, " +
+
+  const dbar = optRow('Direction check', [3]); rows.push(dbar);
+  const dTxt = el('span', '', dbar);
+
+  el('p', 'muted foot', box, 'Hand signs in modes 1–4: a thumbs-up plays the happy move, a middle finger the angry move. Mode 5 ignores the camera.');
+
+  function render() {
+    const n = A.stage;
+    for (const k in cards) cards[k].elt.classList.toggle('on', +k === n);
+    optHead.html(`Mode ${n} settings: ${MODE_INFO[n].name}`);
+    for (const r of rows) r.style('display', r.modes.includes(n) ? '' : 'none');
+    showStart();
+    dTxt.html(signed(2) && signed(3) ? 'done ✓ The shoulder and elbow can move.'
+      : 'not done yet. The shoulder and elbow stay upright until it is: open <b>Setup and testing</b> below.');
+  }
+  function pickMode(n) {
+    A.stage = n; settings.stage = n; saveSettings();
+    if (n === 5) Object.assign(MAN, { r: IK.w0[0], z: IK.w0[1], yaw: 0 });
+    render();
+  }
+
+  // 3. setup and testing: only needed once, or when something goes the wrong way
+  const setup = el('details', 'box setup');
+  const sum = el('summary', '', setup);
+  const sumTxt = el('span', 'muted', sum);
+  sum.elt.prepend('Setup and testing ');
+  const fl = el('div', 'opt', setup);
+  el('b', '', fl, 'Wrong way?');
+  btn('Base turns away from you: Flip base', fl, () => flip(1));
+  btn('Head nods the wrong way: Flip head', fl, () => flip(4));
+  el('span', 'muted', fl, 'Takes effect right away, even while it follows.');
+
+  const p = el('div', 'panel', setup);
+  el('h3', '', p, 'Direction check (once): needed for mode 3, and for the shoulder and elbow in modes 4 and 5');
+  el('div', 'muted', p, "Modes 1 and 2 and the hand-sign moves work without it: if the base or head goes the wrong way, use Flip above. " +
+            "To check a joint: arm roughly upright, hands clear, " +
             "click Test; it moves to its middle, then about 13° one way at 40% strength, and back when you answer. " +
-            "Answer from the arm's point of view: its front is the way it faces.").class('muted').parent(p);
+            "Answer from the arm's point of view: its front is the way it faces.");
   for (const i of [4, 3, 2, 1]) {                           // wrist first, base last, like Arm Doctor's checks
     const [name, q, a, b] = DIR_Q[i];
     const row = createDiv('').class('row'); row.parent(p);
@@ -677,12 +740,18 @@ function armControls() {
     bb.mousePressed(() => answerJoint(i, -1));
     DIR.rows[i] = { ask, msg, busy: false };
   }
+  DIR.tools = el('div', 'opt', setup);
+  el('b', '', DIR.tools, 'Camera and eyes');
   DIR.refresh = () => {
     for (const i of [1, 2, 3, 4]) {
       const r = DIR.rows[i];
       if (r && !r.busy) r.msg.html(ARM.sign[i] === 1 || ARM.sign[i] === -1 ? 'set ✓' : 'not set yet');
     }
+    const k = [1, 2, 3, 4].filter(signed).length;
+    sumTxt.html(`· direction check ${k === 4 ? 'done ✓' : `${k} of 4 joints set`} · flip buttons · camera and eyes`);
+    render();
   };
+  render(); DIR.refresh();
   loadSigns();
 }
 
@@ -839,7 +908,7 @@ function drawAll(now) {
   else fill(SOFT);
   text(armLine(sv), 14, 568);
   textStyle(NORMAL); fill(SOFT);
-  text(S.ok ? 'T-Display: connected' + (M.mirror ? '     left/right flipped' : '') : 'T-Display: ' + (S.err || 'not connected: click "Connect T-Display" below'), 14, 590);
+  text(S.ok ? 'T-Display: connected' + (M.mirror ? '     left/right flipped' : '') : 'T-Display: ' + (S.err || (SERVER ? 'not connected: click "Connect T-Display" in Setup and testing' : 'not connected: click "Connect T-Display" below')), 14, 590);
   text(SERVER ? 'keys:  c calibrate   m flip   w wave   1 thumbs up   2 middle finger   h hand distance   space TORQUE OFF'
               : 'keys:  c calibrate   m flip   w wave   s sat 45 min   z skip 30 s   1 thumbs up   2 middle finger', 14, 612);
 }
