@@ -8,17 +8,49 @@
     <style>
       html, body { margin: 0; padding: 0; background: #ecebe6; font-family: Helvetica, Arial, sans-serif; color: #141414; }
       canvas { display: block; }
+      button { font: inherit; font-size: 14px; padding: 6px 12px; border-radius: 8px; border: 1px solid #bbb; background: #fff; color: inherit; cursor: pointer; }
+      button:hover { border-color: #777; }
+      select { font: inherit; font-size: 14px; padding: 4px 6px; border-radius: 7px; border: 1px solid #bbb; background: #fff; }
+      .muted { color: #777; }
       .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 10px; }
-      .bar button { font: inherit; font-size: 14px; padding: 6px 12px; border-radius: 8px; border: 1px solid #bbb; background: #fff; cursor: pointer; }
-      .bar button.go { background: #1f6f3f; color: #fff; border-color: #1f6f3f; }
-      .bar button.stop { background: #d7261e; color: #fff; border-color: #d7261e; font-weight: bold; }
-      .bar label { font-size: 14px; }
-      .panel { margin: 8px 10px 16px; padding: 10px 12px; background: #f6f5f1; border-radius: 10px; font-size: 14px; max-width: 1156px; }
+      .bar.main { margin: 10px 10px 12px; }
+      .bar.main button { font-size: 15px; padding: 9px 16px; }
+      button.go { background: #1f6f3f; color: #fff; border-color: #1f6f3f; font-weight: bold; }
+      button.stop { background: #d7261e; color: #fff; border-color: #d7261e; font-weight: bold; }
+      .box { margin: 0 10px 12px; padding: 14px 16px; background: #f6f5f1; border-radius: 12px; font-size: 14px; max-width: 1148px; }
+      .boxhead { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; }
+      .boxhead h2 { margin: 0; font-size: 18px; }
+      /* the five modes, grouped by what drives the arm */
+      .modes { display: grid; grid-template-columns: 3fr 1fr 1fr; gap: 14px; }
+      .group { display: flex; flex-direction: column; }
+      .glabel { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: #777; margin: 0 0 6px 2px; }
+      .cards { flex: 1; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 8px; }
+      .card { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; text-align: left; padding: 10px 12px; height: 100%; align-self: stretch; justify-content: flex-start;
+              border: 1px solid #d9d6cc; border-radius: 10px; background: #fbfaf7; color: #555; }
+      .card .num { font-size: 12px; font-weight: bold; width: 22px; height: 22px; line-height: 22px; text-align: center; border-radius: 50%; background: #e4e1d8; color: #555; }
+      .card .name { font-size: 15px; font-weight: bold; color: #141414; }
+      .card .desc { font-size: 13px; line-height: 1.35; }
+      .card:hover { border-color: #999; }
+      .card.on { border: 2px solid #141414; padding: 9px 11px; background: #fff; color: #333; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+      .card.on .num { background: #141414; color: #fff; }
+      /* settings for the chosen mode */
+      .opts { margin-top: 14px; padding: 10px 14px; background: #fff; border-radius: 10px; border: 1px solid #e4e1d8; }
+      .opts h3 { margin: 0 0 6px; font-size: 15px; }
+      .opt { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; }
+      .opt > b:first-child { width: 128px; flex: none; }
+      .opt .val { min-width: 130px; text-align: center; font-weight: bold; }
+      .opt button { padding: 4px 10px; border-radius: 7px; }
+      b.blue { color: #3d8fe0; } b.green { color: #28a046; }
+      .foot { margin: 10px 2px 0; font-size: 13px; }
+      /* setup and testing (folded away) */
+      details.setup summary { cursor: pointer; font-weight: bold; font-size: 15px; }
+      details.setup summary .muted { font-weight: normal; font-size: 14px; }
+      details.setup[open] summary { margin-bottom: 8px; }
+      .panel { margin: 10px 0; padding: 10px 12px; background: #fff; border: 1px solid #e4e1d8; border-radius: 10px; }
       .panel h3 { margin: 0 0 6px; font-size: 15px; }
       .row { display: flex; gap: 8px; align-items: center; margin: 6px 0; flex-wrap: wrap; }
       .row b { width: 110px; }
-      .row button { font: inherit; padding: 4px 10px; border-radius: 7px; border: 1px solid #bbb; background: #fff; cursor: pointer; }
-      .muted { color: #777; }
+      .row button { padding: 4px 10px; border-radius: 7px; }
     </style>
   </head>
   <body>
