@@ -16,6 +16,9 @@ Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 - Two hands in view: mode 4 locks onto one (the closest when it first appears) and keeps it until it's gone for 0.5 s.
 - Mode 5, drag the arm: side and top views with the real arm drawn live (green), blue handles to drag it, and a button to keep the pose as mode 4's starting pose. Default is more upright: forearm 65° from vertical.
 - J4 direction flipped to −1 after checking on the real arm.
+- The head joins in over Bluetooth: Connect head on the Follow page links Chrome to the head (BunnyHead, Nordic UART service). The eyes look at what the arm follows (your face, or your hand in mode 4), relative to where the head points; the face and ears follow the mood; J5 never moves for the camera. Head test buttons and an ear check in Setup and testing.
+- `BunnyHead.ino`: Bluetooth LE alongside USB (and Noam's optional Wi-Fi), answers sent back to the sender, `PING`, mood-driven ears, a 2 s watchdog when the camera goes quiet. The head on the build is a XIAO ESP32-C5.
+- Arm Doctor's Build tab parts list brought up to date on the build laptop's copy.
 - Follow page controls tidied: Start / Stop / Torque OFF on their own row, the five modes as cards grouped by what moves the arm (face, hand, you), only the chosen mode's settings shown, and the Flip buttons, direction check and camera buttons folded into Setup and testing. "Moves" is now "mode" on screen.
 
 ## Vb11 (December 2026), current

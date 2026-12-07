@@ -78,6 +78,8 @@ The controls under the video, top to bottom: Start / Stop / Torque OFF; **Mode**
 | Direction check (Setup and testing) | Per joint: moves to 2048, then 2200 (about 13°); you click which way it went. |
 | Hand signs | Modes 1–4, any hand. Thumbs-up: happy move, about 1.2 s (base wiggles ±10° twice while the head nods). Middle finger: angry move (head back 20° and a short shake for 1.2 s, then turned 25° away, head down, while the mood lasts). |
 | Keys | c calibrate the camera, m mirror, w pretend wave, 1 / 2 pretend thumbs-up / middle finger, h (mode 4) your hand's distance now is the middle. |
+| Connect head (top row) | The head over Bluetooth: Chrome lists the heads it can see, pick BunnyHead. About 15 times a second the page sends the mood and where the eyes should look (see [head.md](head.md)), whether or not the arm is following. If the link drops while the page is open, it reconnects by itself every 2 s; after a reload, click again. |
+| Head (Setup and testing) | The head's status, Flip eyes left/right and up/down (saved in the browser), test buttons (Happy, Surprised, Sleepy, Centre) and an ear check (Ears 0 / 5 / 10 / 15). A test pauses the camera's lines for 6 s. |
 | Connect T-Display (Setup and testing) | Optional eyes on a LilyGO T-Display-S3 running `follow/TrackEyes/` (Arduino, TFT_eSPI). |
 
 **Safety in the follow worker** (`_follow` in `arm_doctor.py`)
@@ -152,7 +154,7 @@ Conversion once directions are known: `steps = 2048 + sign × degrees × 4096 / 
 
 ## Head firmware
 
-Not written yet. See [head.md](head.md) for what's decided and what's open.
+`firmware/head/BunnyHead/BunnyHead.ino`: the face, the ears and J5, and the Bluetooth link to the Follow page. See [head.md](head.md).
 
 ## Agent prompts
 

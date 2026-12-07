@@ -12,7 +12,10 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 ## Head
 
 - [x] Head chosen: the 2.0in screen head.
-- [ ] Write the head firmware (XIAO ESP32S3): screen, ear servo, roll servo, Wi-Fi link. Open decisions are listed in [head.md](head.md).
+- [x] Head firmware (`firmware/head/BunnyHead/`): screen, ear servo, roll servo; the camera drives it over Bluetooth from the Follow page. See [head.md](head.md).
+- [ ] Ear check on the real head: `EAR_ZERO`, `EAR_DIR`, `EAR_MAX` (Follow page, Setup and testing, Head test, Ears). Then the mood-driven ears on the arm.
+- [ ] J5 straight at boot (`ROLL_ZERO` = 90) before mounting the head.
+- [ ] After a page reload, Chrome needs a click on Connect head again (it can't reconnect by itself unless its Web Bluetooth "new permissions backend" is on).
 - [ ] Decide the XIAO pin map and add it to [wiring.md](wiring.md).
 
 ## Person following
@@ -22,7 +25,7 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 - [ ] Try mode 2 (head tilt) and mode 3 (bunny / nap poses on J2–J3) on the real arm.
 - [x] Mode 4 (follow my hand, IK) and mode 5 (drag the arm) run on the real arm; J4 direction fixed to −1.
 - [ ] On the real arm: the faster happy move, the angry move, Hand follow × above 1, and two hands in view.
-- [ ] Head screen: send the eye messages through Arm Doctor (USB now, the head's Wi-Fi later) instead of from the browser.
+- [x] Head eyes and ears from the camera, over Bluetooth from the Follow page.
 
 ## Simulation (idea)
 

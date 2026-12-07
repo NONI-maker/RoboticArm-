@@ -5,7 +5,11 @@
   What it does
     - Draws the dot-matrix bunny face (same faces as the 3D viewer), with blinking and gaze.
     - Drives the ear/gripper servo (D4) and the J5 roll servo (D5), smoothly and inside limits.
-    - Takes text commands over USB serial (115200), one per line. Optional: the same lines over Wi-Fi (UDP).
+    - Takes text commands over USB serial (115200), one per line, and the same lines over Bluetooth LE
+      (name "BunnyHead", Nordic UART service). Optional: the same lines over Wi-Fi (UDP), off unless WIFI_SSID is set.
+    - Camera control: the Follow page (Chrome, Web Bluetooth) sends "E <mood> <gx> <gy>" about 15 times a second.
+      The eyes look where it says; when the mood changes, the face and the ears change with it (J5 roll never moves).
+      No line for 2 s: the eyes wander on their own and the ears relax.
 
   Wiring (see the Head wiring page)
     Screen: SCL->D8  SDA->D10  RES->D3  DC->D0  CS->D1  VCC->3V3  GND->GND
@@ -24,13 +28,25 @@
     LOOK <gx> <gy>     where the eyes look, -1..1 each (LOOK off = wander on its own)
     CENTER             ears closed, roll straight, face idle
     STATUS             prints the current state
+    PING               answers "pong ..." (the Follow page uses it to show the head is there)
     E <mood> <gx> <gy>|...   the Follow page's line: mood awake/happy/surprised/sleepy/asleep/angry + gaze
+
+  Bluetooth (Nordic UART service, so phone apps like nRF Connect can talk to it too)
+    service 6E400001-B5A3-F393-E0A9-E50E24DCCA9E
+    RX  6E400002-...  write lines here (newline-terminated; long lines may arrive in pieces)
+    TX  6E400003-...  answers come back here as notifications, newline-terminated
 */
 #include <SPI.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ST7789.h>
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#if defined(CONFIG_BLUEDROID_ENABLED)
+#include <BLE2902.h>
+#endif
 #include <math.h>
 
 // ---------------- pins, by XIAO pad name (S3: GPIO 7 9 4 1 2 5 6 / C5: GPIO 8 10 7 1 0 23 24) ----------------
@@ -56,6 +72,14 @@ const float ROLL_LIMIT = 60;   // max roll each way (deg); check the head lead d
 const float EAR_SPEED  = 160;  // deg per second
 const float ROLL_SPEED = 90;
 
+// ---------------- camera control: ears for each mood (deg, 0 closed .. EAR_MAX) ----------------
+const float EAR_REST      = 8;     // awake: relaxed
+const float EAR_HAPPY     = 18;    // happy: up (after the happy wiggle)
+const float EAR_SLEEPY    = 3;     // sleepy: drooping
+const float EAR_SLOW      = 40;    // deg per second when drooping to sleep
+const unsigned long LINK_TIMEOUT = 2000;   // ms without an E line: eyes wander, ears rest
+const char *BLE_NAME = "BunnyHead";
+
 // ---------------- optional Wi-Fi: leave empty to stay USB-only. Don't commit a real password to git. ----------------
 const char *WIFI_SSID = "";
 const char *WIFI_PASS = "";
@@ -66,6 +90,7 @@ Adafruit_ST7789 tft(&SPI, TFT_CS, TFT_DC, TFT_RST);
 GFXcanvas16 *cv = nullptr;
 WiFiUDP udp;
 bool wifiOn = false;
+
 
 const int SW = 320, SH = 240, NW = 48, NH = 36;
 const float CELL = 320.0f / NW;            // 6.67 px per dot
@@ -131,6 +156,9 @@ struct Emote { const char *name; Face face; unsigned long dur, rin; };
 const Emote EMOTES[] = { {"hello", F_HELLO, 2600, 380}, {"happy", F_HAPPY, 2600, 380}, {"curious", F_CURIOUS, 3000, 380},
   {"surprised", F_SURPRISED, 2000, 110}, {"sad", F_SAD, 3400, 380}, {"sleepy", F_SLEEPY, 4200, 900}, {"love", F_LOVE, 3400, 380} };
 int emote = -1; unsigned long emoteT0 = 0; float emBaseEar = 0, emBaseRoll = 0;
+bool emRoll = true;                    // false: this emote leaves J5 alone (the camera's emotes)
+float earSpeed = EAR_SPEED;
+String camMood = ""; unsigned long lastE = 0; bool camLink = false;   // the camera's last mood, and when its last line came
 
 // ---------------- the faces (ported from the viewer's paint()) ----------------
 void buildFace(unsigned long t) {
@@ -236,7 +264,7 @@ void writeServos() {
   servoAngle(ROLL_PIN, ROLL_ZERO + ROLL_DIR * rollNow);
 }
 void stepServos(float dt) {
-  float de = clampf(earGoal - earNow, -EAR_SPEED * dt, EAR_SPEED * dt), dr = clampf(rollGoal - rollNow, -ROLL_SPEED * dt, ROLL_SPEED * dt);
+  float de = clampf(earGoal - earNow, -earSpeed * dt, earSpeed * dt), dr = clampf(rollGoal - rollNow, -ROLL_SPEED * dt, ROLL_SPEED * dt);
   earNow += de; rollNow += dr; writeServos();
 }
 // the viewer's emotes: ear spread (qg, absolute) and roll (q5, added to where the head was)
@@ -259,8 +287,83 @@ void runEmote(unsigned long now) {
   float e = fminf(1, fminf((float)el / E.rin, (float)(E.dur - el) / 500.0f)); e = e * e * (3 - 2 * e);
   float ear, roll; emoteTargets(emote, el / 1000.0f, ear, roll);
   earGoal = clampf(emBaseEar + (ear - emBaseEar) * e, 0, EAR_MAX);
-  rollGoal = clampf(emBaseRoll + roll * e, -ROLL_LIMIT, ROLL_LIMIT);
+  rollGoal = emRoll ? clampf(emBaseRoll + roll * e, -ROLL_LIMIT, ROLL_LIMIT) : emBaseRoll;
 }
+void startEmote(int i, bool roll) {
+  if (emote < 0) { emBaseEar = earGoal; emBaseRoll = rollGoal; }
+  emote = i; emoteT0 = millis(); face = EMOTES[i].face; emRoll = roll; earSpeed = EAR_SPEED;
+}
+int findEmote(const char *n) { for (int i = 0; i < (int)(sizeof(EMOTES) / sizeof(EMOTES[0])); i++) if (!strcasecmp(n, EMOTES[i].name)) return i; return -1; }
+
+// the camera's mood changed: new face, new ears (J5 stays where it is)
+void moodChanged(const String &m, int f) {     // f: a Face
+  emote = -1; face = baseFace = (Face)f; earSpeed = EAR_SPEED;
+  float ear = EAR_REST;
+  if (m == "happy") ear = EAR_HAPPY;
+  else if (m == "sleepy") { ear = EAR_SLEEPY; earSpeed = EAR_SLOW; }
+  else if (m == "asleep") { ear = 0; earSpeed = EAR_SLOW; }
+  else if (m == "angry") ear = 0;
+  ear = clampf(ear, 0, EAR_MAX);
+  if (m == "happy" || m == "surprised") { startEmote(findEmote(m.c_str()), false); emBaseEar = ear; }   // wiggle / pop, then settle
+  else earGoal = ear;
+}
+
+// ---------------- Bluetooth LE: the Follow page writes lines, answers go back as notifications ----------------
+#define NUS_SERVICE "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define NUS_RX      "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+#define NUS_TX      "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
+BLECharacteristic *bleTx = nullptr;
+volatile bool bleOn = false;            // a central (the page) is connected
+QueueHandle_t bleLines;                 // whole lines from Bluetooth, handed to the main loop
+struct BleLine { char s[128]; };
+bool fromBle = false;                   // the command being handled came over Bluetooth
+
+class RxCallbacks : public BLECharacteristicCallbacks {
+  String buf;                           // a line can arrive in several writes
+  void onWrite(BLECharacteristic *c) {
+    String v = c->getValue();
+    for (unsigned i = 0; i < v.length(); i++) {
+      char ch = v[i];
+      if (ch == '\n' || ch == '\r') {
+        if (buf.length()) { BleLine l; strncpy(l.s, buf.c_str(), sizeof(l.s) - 1); l.s[sizeof(l.s) - 1] = 0; xQueueSend(bleLines, &l, 0); }
+        buf = "";
+      } else if (buf.length() < 120) buf += ch;
+    }
+  }
+};
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *s) { bleOn = true; }
+  void onDisconnect(BLEServer *s) { bleOn = false; BLEDevice::startAdvertising(); }   // ready for the page to come back
+};
+void bleStart() {
+  bleLines = xQueueCreate(16, sizeof(BleLine));
+  BLEDevice::init(BLE_NAME);
+  BLEDevice::setMTU(185);
+  BLEServer *srv = BLEDevice::createServer(); srv->setCallbacks(new ServerCallbacks());
+  BLEService *svc = srv->createService(NUS_SERVICE);
+  BLECharacteristic *rx = svc->createCharacteristic(NUS_RX, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  rx->setCallbacks(new RxCallbacks());
+  bleTx = svc->createCharacteristic(NUS_TX, BLECharacteristic::PROPERTY_NOTIFY);
+#if defined(CONFIG_BLUEDROID_ENABLED)
+  bleTx->addDescriptor(new BLE2902());
+#endif
+  svc->start();
+  BLEAdvertising *adv = BLEDevice::getAdvertising();      // name only: a 128-bit UUID and the name don't both fit in one packet
+  adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+}
+
+// every answer goes to USB, and back over Bluetooth when the command came over Bluetooth
+void reply(const String &s) {
+  Serial.println(s);
+  if (!fromBle || !bleOn || !bleTx) return;
+  String t = s + "\n";
+  for (unsigned i = 0; i < t.length(); i += 20) {           // 20 bytes fits any connection
+    String part = t.substring(i, i + 20);
+    bleTx->setValue((uint8_t *)part.c_str(), part.length()); bleTx->notify();
+  }
+}
+String fmt(const char *f, ...) { char b[128]; va_list a; va_start(a, f); vsnprintf(b, sizeof(b), f, a); va_end(a); return String(b); }
 
 // ---------------- commands ----------------
 int findFace(const String &n) { for (int i = 0; i < F_COUNT; i++) if (n.equalsIgnoreCase(FACE_NAMES[i])) return i; return -1; }
@@ -269,36 +372,53 @@ void handle(String line) {
   int bar = line.indexOf('|'); if (bar >= 0) line = line.substring(0, bar);
   int sp = line.indexOf(' '); String cmd = sp < 0 ? line : line.substring(0, sp), arg = sp < 0 ? "" : line.substring(sp + 1);
   cmd.toUpperCase(); arg.trim();
-  if (cmd == "FACE") { int f = findFace(arg); if (f < 0) { Serial.println("err unknown face"); return; }
-    emote = -1; face = baseFace = (Face)f; Serial.println("ok face " + arg); }
-  else if (cmd == "EMOTE") { for (int i = 0; i < (int)(sizeof(EMOTES) / sizeof(EMOTES[0])); i++) if (arg.equalsIgnoreCase(EMOTES[i].name)) {
-      if (emote < 0) { emBaseEar = earGoal; emBaseRoll = rollGoal; }
-      emote = i; emoteT0 = millis(); face = EMOTES[i].face; Serial.println("ok emote " + arg); return; }
-    Serial.println("err unknown emote"); }
-  else if (cmd == "EARS") { emote = -1; earGoal = clampf(arg.toFloat(), 0, EAR_MAX); Serial.printf("ok ears %.1f\n", earGoal); }
-  else if (cmd == "ROLL") { emote = -1; rollGoal = clampf(arg.toFloat(), -ROLL_LIMIT, ROLL_LIMIT); Serial.printf("ok roll %.1f\n", rollGoal); }
-  else if (cmd == "LOOK") { if (arg.equalsIgnoreCase("off")) { lookFixed = false; Serial.println("ok look off"); return; }
-    float gx, gy; if (sscanf(arg.c_str(), "%f %f", &gx, &gy) == 2) { lookTX = clampf(gx, -1, 1); lookTY = clampf(gy, -1, 1); lookFixed = true; Serial.println("ok look"); }
-    else Serial.println("err LOOK gx gy"); }
-  else if (cmd == "CENTER") { emote = -1; earGoal = 0; rollGoal = 0; face = baseFace = F_IDLE; Serial.println("ok center"); }
-  else if (cmd == "STATUS") Serial.printf("face %s ears %.1f roll %.1f look %.2f %.2f wifi %s\n", FACE_NAMES[face], earNow, rollNow, lookX, lookY,
-                                          wifiOn ? WiFi.localIP().toString().c_str() : "off");
+  if (cmd == "FACE" || cmd == "EMOTE" || cmd == "EARS" || cmd == "ROLL" || cmd == "LOOK" || cmd == "CENTER") { camLink = false; camMood = ""; }   // you're in charge until the camera's next line
+  if (cmd == "FACE") { int f = findFace(arg); if (f < 0) { reply("err unknown face"); return; }
+    emote = -1; face = baseFace = (Face)f; reply("ok face " + arg); }
+  else if (cmd == "EMOTE") { int i = findEmote(arg.c_str()); if (i < 0) { reply("err unknown emote"); return; }
+    startEmote(i, true); reply("ok emote " + arg); }
+  else if (cmd == "EARS") { emote = -1; earSpeed = EAR_SPEED; earGoal = clampf(arg.toFloat(), 0, EAR_MAX); reply(fmt("ok ears %.1f", earGoal)); }
+  else if (cmd == "ROLL") { emote = -1; rollGoal = clampf(arg.toFloat(), -ROLL_LIMIT, ROLL_LIMIT); reply(fmt("ok roll %.1f", rollGoal)); }
+  else if (cmd == "LOOK") { if (arg.equalsIgnoreCase("off")) { lookFixed = false; reply("ok look off"); return; }
+    float gx, gy; if (sscanf(arg.c_str(), "%f %f", &gx, &gy) == 2) { lookTX = clampf(gx, -1, 1); lookTY = clampf(gy, -1, 1); lookFixed = true; reply("ok look"); }
+    else reply("err LOOK gx gy"); }
+  else if (cmd == "CENTER") { emote = -1; earSpeed = EAR_SPEED; earGoal = 0; rollGoal = 0; face = baseFace = F_IDLE; reply("ok center"); }
+  else if (cmd == "STATUS") reply(fmt("face %s ears %.1f roll %.1f look %.2f %.2f bluetooth %s camera %s wifi %s", FACE_NAMES[face], earNow, rollNow, lookX, lookY,
+                                      bleOn ? "on" : "waiting", camLink ? camMood.c_str() : "off", wifiOn ? WiFi.localIP().toString().c_str() : "off"));
+  else if (cmd == "PING") reply(fmt("pong face %s ears %.1f mood %s", FACE_NAMES[face], earNow, camLink ? camMood.c_str() : "-"));
   else if (cmd == "E") {   // Follow page: E <mood> <gx> <gy>
     char m[16] = ""; float gx = 0, gy = 0; sscanf(arg.c_str(), "%15s %f %f", m, &gx, &gy);
     String mood(m); Face f = F_IDLE;
     if (mood == "happy") f = F_HAPPY; else if (mood == "surprised") f = F_SURPRISED; else if (mood == "sleepy" || mood == "asleep") f = F_SLEEPY;
     else if (mood == "angry") f = F_ANGRY;
-    if (emote < 0) face = baseFace = f; else baseFace = f;
+    if (mood != camMood) { camMood = mood; moodChanged(mood, f); }      // a new mood: face + ears
+    else if (emote < 0) face = baseFace = f; else baseFace = f;
     lookTX = clampf(gx, -1, 1); lookTY = clampf(gy, -1, 1); lookFixed = true;
+    lastE = millis(); camLink = true;
   }
-  else if (cmd == "HELP") Serial.println("FACE name | EMOTE name | EARS deg | ROLL deg | LOOK gx gy | LOOK off | CENTER | STATUS");
-  else Serial.println("err unknown command (HELP)");
+  else if (cmd == "HELP") reply("FACE name | EMOTE name | EARS deg | ROLL deg | LOOK gx gy | LOOK off | CENTER | STATUS | PING");
+  else reply("err unknown command (HELP)");
 }
 
 String serBuf;
 void pollInput() {
   while (Serial.available()) { char c = Serial.read(); if (c == '\n' || c == '\r') { handle(serBuf); serBuf = ""; } else if (serBuf.length() < 120) serBuf += c; }
   if (wifiOn) { int n = udp.parsePacket(); if (n > 0) { char b[128]; int k = udp.read(b, sizeof(b) - 1); if (k > 0) { b[k] = 0; handle(String(b)); } } }
+  BleLine l;
+  for (int i = 0; i < 16 && xQueueReceive(bleLines, &l, 0) == pdTRUE; i++) { fromBle = true; handle(String(l.s)); fromBle = false; }
+}
+
+// the camera went quiet: eyes wander on their own, ears relax, plain face
+void linkWatchdog(unsigned long now) {
+  if (!camLink || now - lastE < LINK_TIMEOUT) return;
+  camLink = false; camMood = ""; lookFixed = false;
+  if (emote < 0) { face = baseFace = F_IDLE; earSpeed = EAR_SPEED; earGoal = EAR_REST; } else { baseFace = F_IDLE; emBaseEar = EAR_REST; }
+}
+
+// two lines of text on the screen (boot status)
+void bootText(const char *a, const char *b) {
+  tft.fillScreen(ST77XX_BLACK); tft.setTextColor(ST77XX_WHITE); tft.setTextSize(2);
+  tft.setCursor(16, 90); tft.print(a); tft.setCursor(16, 120); tft.print(b);
 }
 
 // =====================================================================================
@@ -319,14 +439,18 @@ void setup() {
     if (WiFi.status() == WL_CONNECTED) { udp.begin(UDP_PORT); wifiOn = true; Serial.printf("wifi %s udp %u\n", WiFi.localIP().toString().c_str(), UDP_PORT); }
     else Serial.println("wifi failed, USB only");
   }
+  bleStart();
+  bootText("Bluetooth: BunnyHead", "waiting for the Follow page");
+  delay(2000);
   randomSeed(esp_random());
-  Serial.println("BunnyHead ready. HELP for commands.");
+  Serial.println("BunnyHead ready (USB and Bluetooth \"BunnyHead\"). HELP for commands.");
 }
 
 void loop() {
   static unsigned long last = millis();
   unsigned long now = millis(); float dt = (now - last) / 1000.0f; last = now; if (dt > 0.1f) dt = 0.1f;
   pollInput();
+  linkWatchdog(now);
   runEmote(now);
   stepServos(dt);
   if (!lookFixed) { lookTX = sinf(now / 2300.0f) * 0.6f; lookTY = sinf(now / 3100.0f) * 0.3f; }

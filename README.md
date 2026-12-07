@@ -16,8 +16,8 @@ A 3D-printed desk robot arm with a screen face. Four Feetech STS3215 bus servos 
 | Mechanical design (Vb11) | Done. All parts printable on a Bambu P2S. |
 | Arm (J1–J4) | Built and moving on the first base print (safe ranges recorded). Base v10 / lid v11 is the reprint that fixes the cracks and loose corners of that print. |
 | Calibration | J2–J4 safe ranges measured. J1 measured by hand (1707–4038); `desk_arm_calibration.json` still needs a J1 re-sweep. Joint directions set with the Follow page (`software/follow_settings.json`). |
-| Head | 2.0in screen head chosen (the 2.8in head A is kept for reference only). Build steps written. **No head firmware yet.** |
-| Person following | Working (branch `cameracontrol`): the Follow page in Arm Doctor uses the laptop webcam. The base follows your face; a thumbs-up and a middle finger play moves. Moves 4 follows your hand with IK (one hand, even when two are in view), and Moves 5 lets you drag the arm on screen. Head tilt and the mood poses aren't tried on the real arm yet. |
+| Head | 2.0in screen head chosen (the 2.8in head A is kept for reference only). Build steps written. Firmware `firmware/head/BunnyHead/`: the face, ears and J5; the camera drives the eyes and ears over Bluetooth from the Follow page. |
+| Person following | Working (branch `cameracontrol`): the Follow page in Arm Doctor uses the laptop webcam. The base follows your face; a thumbs-up and a middle finger play moves. Mode 4 follows your hand with IK (one hand, even when two are in view), and mode 5 lets you drag the arm on screen. The head's eyes look at what the arm follows. Head tilt and the mood poses aren't tried on the real arm yet. |
 
 Full list: [docs/known-issues.md](docs/known-issues.md).
 
@@ -29,7 +29,7 @@ Full list: [docs/known-issues.md](docs/known-issues.md).
 | Links | Shoulder to elbow 110 mm, elbow to wrist 100 mm, shoulder axis about 112 mm above the desk |
 | Bus | Waveshare Bus Servo Adapter (A), USB-C to the laptop, 1 Mbaud, IDs 1–4 |
 | Power | 12 V 5 A brick into the adapter. A 2-wire tap from J4 feeds an LM2596 set to 5.0 V on the forearm for the roll servo and the head. |
-| Head | 2.0" IPS TFT 240 × 320, SPI (GMT020-02), XIAO ESP32S3, MG90S ear/gripper servo |
+| Head | 2.0" IPS TFT 240 × 320, SPI (GMT020-02), XIAO ESP32-C5 on the build (S3 also works), MG90S ear/gripper servo |
 | Mass | Printed parts about 317 g, hardware about 427 g |
 | Worst shoulder load | 6.85 kg·cm with the arm straight out (23% of stall): pass through it, don't park there |
 

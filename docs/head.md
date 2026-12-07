@@ -39,19 +39,71 @@ The head was checked against the published CAD of the MG90S and the XIAO ESP32S3
 
 ![Real CAD check](images/head_real_cad_check.png)
 
-## Firmware: not written yet
+## Firmware: `firmware/head/BunnyHead/`
 
-Decided:
+Noam's `BunnyHead.ino` draws the dot-matrix bunny face (the same faces as the 3D viewer), blinks, moves the eyes, and drives the ear/gripper servo (D4) and the J5 roll servo (D5) smoothly and inside limits. The laptop does the person tracking with its own webcam; there is no camera on the arm or in the head.
 
-- The laptop does the person tracking with its own webcam. There is **no camera** on the arm or in the head.
-- The laptop tells the XIAO what to do over **Wi-Fi**. USB-C is for flashing only (reachable from the side wall with the head closed).
-- The XIAO drives the screen, the ear/gripper servo and the J5 roll servo.
+**Board on the build: XIAO ESP32-C5.** The code also runs on the XIAO ESP32S3; the pins are named by the XIAO pads. Arduino IDE settings:
 
-Open (decide together before writing code):
+| Setting | Value |
+|---|---|
+| Board | XIAO_ESP32C5 (or XIAO_ESP32S3) |
+| esp32 by Espressif | 3.3.5 or newer (tested with 3.3.12) |
+| PSRAM | Enabled (S3: OPI PSRAM) |
+| USB CDC On Boot | Enabled |
+| Libraries | Adafruit ST7735 and ST7789 Library, Adafruit GFX Library |
 
-- Wi-Fi protocol between laptop and XIAO (HTTP, WebSocket or UDP; message format).
-- Who draws the face: the XIAO draws it, or the laptop sends images. Today the bunny face exists only as an animation in the 3D viewer.
-- XIAO pin map for the screen (SPI + touch), ear servo and roll servo. Add it to [wiring.md](wiring.md).
-- Framework: Arduino or ESP-IDF.
+Pins: screen SCL D8, SDA D10, RES D3, DC D0, CS D1; ear servo D4; roll servo D5. Servo power comes from the LM2596 5 V on the forearm, so on USB alone the servos don't move.
 
-Proposed layout once it starts: `firmware/head/` for the XIAO code, with a README that lists the pin map and the protocol.
+### How the camera drives it
+
+The head has no cable to the laptop: USB-C is for flashing only, and the arm's only USB-C cable goes to the base. The Follow page in Chrome talks to it over **Bluetooth LE** (Web Bluetooth): click **Connect head** and pick **BunnyHead**. About 15 times a second the page sends one line:
+
+```
+E <mood> <gx> <gy>        e.g.  E happy 0.12 -0.30
+```
+
+- **Eyes** (`gx`, `gy`, −1..1): where the target is *relative to where the head points*. The eyes get to you first and settle back to centre once the arm faces you. The target is your face in modes 1–3 and the followed hand in mode 4. About 20° off-centre is the full look sideways (`EYE_RANGE` in `sketch.js`).
+- **Face and ears** change when the mood changes. J5 roll never moves for the camera.
+
+| Mood | Face | Ears (0 closed … `EAR_MAX` 25) |
+|---|---|---|
+| awake | idle | `EAR_REST` 8 |
+| happy | happy, with the happy wiggle | `EAR_HAPPY` 18 |
+| surprised | surprised, ears pop wide | back to 8 |
+| sleepy | sleepy | `EAR_SLEEPY` 3, slowly |
+| asleep | sleepy | 0, slowly |
+| angry | angry | 0 |
+
+- No line for 2 s (`LINK_TIMEOUT`): the eyes wander on their own and the ears go back to rest.
+- A manual command (`FACE`, `EMOTE`, `EARS`, `ROLL`, `LOOK`, `CENTER`) takes over until the camera's next line. The Follow page's head test buttons pause the camera for 6 s for this.
+
+### Bluetooth link
+
+The head advertises as **BunnyHead** with the Nordic UART service, so phone apps such as nRF Connect can talk to it too.
+
+| | UUID | |
+|---|---|---|
+| Service | `6E400001-B5A3-F393-E0A9-E50E24DCCA9E` | |
+| RX | `6E400002-B5A3-F393-E0A9-E50E24DCCA9E` | write text lines here, newline-terminated (a line may arrive in pieces) |
+| TX | `6E400003-B5A3-F393-E0A9-E50E24DCCA9E` | answers come back as notifications, newline-terminated |
+
+Incoming lines go through a queue to the main loop, so Bluetooth never runs a command in the middle of drawing a frame. Noam's optional Wi-Fi (UDP port 4210) is still there, off unless `WIFI_SSID` is filled in.
+
+### Commands (USB serial 115200, Bluetooth, or UDP)
+
+| Command | |
+|---|---|
+| `FACE <name>` | idle happy hello curious sleepy surprised sad focus wink angry love |
+| `EMOTE <name>` | face + ears + roll together: hello happy curious surprised sad sleepy love |
+| `EARS <deg>` | ear spread, 0 (closed) .. `EAR_MAX` |
+| `ROLL <deg>` | head roll, −`ROLL_LIMIT` .. +`ROLL_LIMIT` (0 = straight) |
+| `LOOK <gx> <gy>` / `LOOK off` | where the eyes look / wander on their own |
+| `CENTER` | ears closed, roll straight, face idle |
+| `STATUS` | face, ears, roll, gaze, Bluetooth, camera mood, Wi-Fi |
+| `PING` | `pong face <name> ears <deg> mood <mood>` |
+| `E <mood> <gx> <gy>` | the Follow page's line (above) |
+
+### Before the ears move on their own
+
+On the real head, powered by the arm, press Ears 0, 5, 10 and 15 on the Follow page (Setup and testing, Head test) and watch. If 0 isn't closed, or it opens the wrong way, fix `EAR_ZERO` / `EAR_DIR` / `EAR_MAX` at the top of the file and upload again. Check that J5 sits straight at boot (`ROLL_ZERO` = 90) before mounting the head.

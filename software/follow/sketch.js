@@ -29,6 +29,11 @@ const SPEED_J1 = 60, SPEED_J4 = 40, SPEED_POSE = 45;   // degrees a second
 const MOTION_MIN = 8, SURPRISE_JUMP = 150, HAPPY_LEVEL = 150, HAPPY_HOLD = 0.8, DARK_LEVEL = 12;
 const SLEEPY_AFTER = 25, SLEEP_AFTER = 60, PEEKABOO = 3, SIT_LIMIT = 45 * 60, AWAY_RESET = 120;
 const GAIN = 1.8;             // eyes: how far they move for how far you move in the picture
+const HEAD_NAME = 'BunnyHead';                          // the head (XIAO + screen + ears) over Bluetooth
+const NUS = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';     // Nordic UART service: lines in on RX, answers out on TX
+const NUS_RX = '6e400002-b5a3-f393-e0a9-e50e24dcca9e', NUS_TX = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+const HEAD_HZ = 15;           // lines a second to the head
+const EYE_RANGE = 20;         // head eyes: degrees off-centre for a full look sideways
 
 // hand signs
 const SIGN_HOLD = 0.3;        // seconds a sign has to be held before it counts
@@ -84,6 +89,8 @@ let settings = {};
 const M = newMoods();
 const A = newArm();
 const S = { port: null, writer: null, busy: false, ok: false, err: '', lastSend: 0 };
+const HEAD = { dev: null, rx: null, on: false, want: false, opening: false, busy: false, err: '', last: 0, pingT: 0, retryT: 0,
+               queue: [], pauseUntil: 0, reply: '', replyT: -9, buf: '', seenT: -9, gaze: [0, 0], flipX: false, flipY: false, ui: {} };
 const ARM = { port: '', on: false, busy: false, reply: null, err: '', lastSend: 0, sign: {}, locked: false, startedAt: 0,
               front: 3091, limits: {}, idle: null, idleT: 0, polling: false };   // idle: servo readings while not following
 
@@ -93,7 +100,7 @@ function preload() {
 }
 
 function setup() {
-  const cnv = createCanvas(1180, 640);
+  const cnv = createCanvas(1180, SERVER ? 662 : 640);
   pixelDensity(1);
   Object.assign(cnv.elt.style, { width: '100%', height: 'auto', maxWidth: '1180px' });   // shrinks to fit the preview (p5's own .style() would also shrink what background() clears)
   textFont('Helvetica');
@@ -120,6 +127,8 @@ function setup() {
   const b3 = createButton('Pretend wave (w)'); b3.parent(bar); b3.mousePressed(() => keyAct('w'));
   t0 = millis() / 1000;
   autoConnect();
+  HEAD.flipX = !!settings.headFlipX; HEAD.flipY = !!settings.headFlipY;
+  headAuto();
 }
 
 function clock() { return millis() / 1000 - t0 + skew; }
@@ -138,6 +147,7 @@ function draw() {
   if (SERVER && !ARM.on && now - ARM.idleT > 0.5) { ARM.idleT = now; pollIdle(); }   // the real arm, while not following
   armUpdate(A, reading, M, now, dt);
   if (SERVER && ARM.on && now - ARM.lastSend >= 1 / ARM_HZ) { ARM.lastSend = now; armSend(); }
+  headTick(now);
   if (now - S.lastSend > 1 / 15) {                 // about 15 lines a second
     S.lastSend = now;
     const g = gaze(M), c = captions(M, now);
@@ -633,6 +643,7 @@ function armControls() {
   btn('▶ Start following', bar, startFollow, 'go');
   btn('Stop (back to facing you)', bar, stopFollow);
   btn('■ Torque OFF (space)', bar, torqueOff, 'stop');
+  HEAD.ui.btn = btn('Connect head (Bluetooth)', bar, connectHead, 'head');
 
   // 2. mode: five cards in three groups, then the settings for the chosen mode
   const box = el('section', 'box');
@@ -719,6 +730,20 @@ function armControls() {
   btn('Head nods the wrong way: Flip head', fl, () => flip(4));
   el('span', 'muted', fl, 'Takes effect right away, even while it follows.');
 
+  const hd = el('div', 'opt', setup);
+  el('b', '', hd, 'Head');
+  HEAD.ui.status = el('span', '', hd, 'not connected');
+  const flipEyes = (k, key) => { HEAD[k] = !HEAD[k]; settings[key] = HEAD[k]; saveSettings(); };
+  btn('Eyes look the wrong way left/right: Flip', hd, () => flipEyes('flipX', 'headFlipX'));
+  btn('… up/down: Flip', hd, () => flipEyes('flipY', 'headFlipY'));
+  const ht = el('div', 'opt', setup);
+  el('b', '', ht, 'Head test');
+  for (const [label, cmds] of [['Happy', ['EMOTE happy']], ['Surprised', ['EMOTE surprised']], ['Sleepy', ['FACE sleepy', 'EARS 3']], ['Centre', ['CENTER']]])
+    btn(label, ht, () => cmds.forEach(headCmd));
+  el('span', 'muted', ht, 'Ears:');
+  for (const d of [0, 5, 10, 15]) btn(String(d), ht, () => headCmd('EARS ' + d));
+  el('span', 'muted', ht, 'The camera lets go of the head for 6 s. The ears only move when the head gets power from the arm.');
+
   const p = el('div', 'panel', setup);
   el('h3', '', p, 'Direction check (once): needed for mode 3, and for the shoulder and elbow in modes 4 and 5');
   el('div', 'muted', p, "Modes 1 and 2 and the hand-sign moves work without it: if the base or head goes the wrong way, use Flip above. " +
@@ -748,7 +773,7 @@ function armControls() {
       if (r && !r.busy) r.msg.html(ARM.sign[i] === 1 || ARM.sign[i] === -1 ? 'set ✓' : 'not set yet');
     }
     const k = [1, 2, 3, 4].filter(signed).length;
-    sumTxt.html(`· direction check ${k === 4 ? 'done ✓' : `${k} of 4 joints set`} · flip buttons · camera and eyes`);
+    sumTxt.html(`· direction check ${k === 4 ? 'done ✓' : `${k} of 4 joints set`} · flip buttons · head tests · camera and eyes`);
     render();
   };
   render(); DIR.refresh();
@@ -837,6 +862,123 @@ async function readLoop(p) {
   } catch (e) { /* unplugged */ } finally { reader.releaseLock(); }
 }
 
+// =====================================================================
+//  the head (BunnyHead) over Bluetooth: the eyes look at what the arm follows, the face and ears follow the mood
+// =====================================================================
+async function connectHead() {          // the button: Chrome lists the heads it can see, you pick BunnyHead
+  if (!navigator.bluetooth) { HEAD.err = 'No Web Bluetooth here: open this in Chrome'; return; }
+  try { headUse(await navigator.bluetooth.requestDevice({ filters: [{ name: HEAD_NAME }], optionalServices: [NUS] })); }
+  catch (e) { HEAD.err = /cancel/i.test(e.message) ? '' : e.message; }
+}
+
+async function headAuto() {            // after a reload: a head Chrome already let this page use, if Chrome allows that
+  try {
+    if (!navigator.bluetooth || !navigator.bluetooth.getDevices) return;
+    const d = (await navigator.bluetooth.getDevices()).find(d => d.name === HEAD_NAME);
+    if (d) headUse(d);
+  } catch (e) { }
+}
+
+function headUse(dev) {
+  if (HEAD.dev === dev && (HEAD.on || HEAD.opening)) return;
+  HEAD.dev = dev; HEAD.want = true; HEAD.on = false;
+  if (!dev._bunny) { dev._bunny = true; dev.addEventListener('gattserverdisconnected', () => { if (HEAD.dev === dev) { HEAD.on = false; HEAD.rx = null; HEAD.busy = false; } }); }
+  headOpen();
+}
+
+async function headOpen() {
+  const dev = HEAD.dev;
+  if (!dev || HEAD.opening) return;
+  HEAD.opening = true; HEAD.retryT = clock();
+  try {
+    const svc = await (await dev.gatt.connect()).getPrimaryService(NUS);
+    const rx = await svc.getCharacteristic(NUS_RX), tx = await svc.getCharacteristic(NUS_TX);
+    await tx.startNotifications();
+    tx.addEventListener('characteristicvaluechanged', e => headHear(new TextDecoder().decode(e.target.value)));
+    if (HEAD.dev !== dev) return;
+    HEAD.rx = rx; HEAD.on = true; HEAD.err = ''; HEAD.busy = false; HEAD.buf = '';
+    HEAD.queue.push('PING');
+  } catch (e) { HEAD.on = false; HEAD.err = e.message; }
+  finally { HEAD.opening = false; }
+}
+
+function headHear(text) {              // the head's answers ("pong ...", "ok ...") arrive in pieces; whole lines only
+  HEAD.buf += text;
+  let i;
+  while ((i = HEAD.buf.indexOf('\n')) >= 0) {
+    const line = HEAD.buf.slice(0, i).trim(); HEAD.buf = HEAD.buf.slice(i + 1);
+    if (line) { HEAD.reply = line; HEAD.replyT = clock(); }
+  }
+  if (HEAD.buf.length > 300) HEAD.buf = '';
+}
+
+async function headWrite(line) {       // one line, in 20-byte pieces (fits any Bluetooth connection), never two at once
+  if (!HEAD.on || !HEAD.rx || HEAD.busy) return;
+  HEAD.busy = true;
+  const rx = HEAD.rx;
+  try {
+    const b = new TextEncoder().encode(line + '\n');
+    for (let i = 0; i < b.length; i += 20) {
+      const part = b.slice(i, i + 20);
+      if (rx.writeValueWithoutResponse) await rx.writeValueWithoutResponse(part); else await rx.writeValue(part);
+    }
+  } catch (e) { HEAD.err = e.message; }
+  finally { HEAD.busy = false; }
+}
+
+function headCmd(line) {               // a test button: the camera lets go of the head for 6 s so you can watch it
+  HEAD.queue.push(line); HEAD.pauseUntil = clock() + 6;
+}
+
+function headTick(now) {
+  if (!HEAD.dev) return;
+  if (!HEAD.on) { if (HEAD.want && !HEAD.opening && now - HEAD.retryT > 2) headOpen(); headUi(now); return; }   // dropped: try again every 2 s
+  headUi(now);
+  if (HEAD.busy) return;
+  if (HEAD.queue.length) { headWrite(HEAD.queue.shift()); return; }
+  if (now - HEAD.pingT > 2) { HEAD.pingT = now; headWrite('PING'); return; }
+  if (now < HEAD.pauseUntil || now - HEAD.last < 0.9 / HEAD_HZ) return;
+  HEAD.last = now;
+  const g = HEAD.gaze = headGaze(now);
+  headWrite(`E ${M.mood} ${g[0].toFixed(2)} ${g[1].toFixed(2)}`);
+}
+
+function headGaze(now) {               // where the head's eyes should look (-1..1), from where the head points now
+  let tgt = null;                                               // the target, seen from the camera (deg): your hand in mode 4, else your face
+  if (A.stage === 4 && IK.lockHand && IK.lockHand.keypoints) {
+    const b = handBox(IK.lockHand);
+    tgt = bearing(A, M.mirror ? 1000 - b.cx * 1000 : b.cx * 1000, b.cy * 1000);
+  } else if (reading && reading.fx >= 0 && M.mood !== 'asleep') tgt = bearing(A, M.mirror ? 1000 - reading.fx : reading.fx, reading.fy);
+  if (!tgt) return now - HEAD.seenT < 1 ? HEAD.gaze             // nobody for a moment: hold;
+    : [constrain(M.want[0] - M.seen[0], -1, 1), constrain(M.want[1] - M.seen[1], -1, 1)];   // then the page's little glances, around the middle
+  HEAD.seenT = now;
+  const q = realQ() || A.q;                                     // where the head really points (the arm's own readings when there are some)
+  const yaw = (tgt[0] - A.cal[0]) - (q.q1 - A.face);            // + = the target is to the arm's left of where the head points
+  const pitch = (tgt[1] - A.cal[1]) + (q.q2 + q.q3 + q.q4);     // + = the target is above it (q2+q3+q4 + = head tipped down)
+  let gx = constrain(yaw / EYE_RANGE, -1, 1), gy = constrain(-pitch / EYE_RANGE, -1, 1);   // the arm's left is your right on its screen; up is -y
+  if (HEAD.flipX) gx = -gx;
+  if (HEAD.flipY) gy = -gy;
+  return [gx, gy];
+}
+
+function headStatus(now) {
+  if (!HEAD.dev) return HEAD.err ? 'head: ' + HEAD.err : 'head: not connected. Click "Connect head" at the top';
+  if (!HEAD.on) return `head: ${HEAD.opening ? 'connecting' : 'reconnecting'} to ${HEAD_NAME}…` + (HEAD.err ? '  (' + HEAD.err + ')' : '');
+  const quiet = now - HEAD.replyT > 5 ? '   (no answer for a while)' : '';
+  const paused = now < HEAD.pauseUntil ? `   test: camera back in ${Math.ceil(HEAD.pauseUntil - now)} s` : '';
+  const m = /face (\w+)/.exec(HEAD.reply);
+  return `head: connected (Bluetooth)${m ? '  ·  face ' + m[1] : ''}   eyes ${HEAD.gaze[0].toFixed(2)} ${HEAD.gaze[1].toFixed(2)}${paused}${quiet}`;
+}
+
+function headUi(now) {                 // the button and the Setup row, a few times a second
+  if (!HEAD.ui.btn || now - (HEAD.ui.t || 0) < 0.3) return;
+  HEAD.ui.t = now;
+  const label = HEAD.on ? 'Head connected ✓' : HEAD.dev ? 'Head: reconnecting…' : 'Connect head (Bluetooth)';
+  if (HEAD.ui.btn.html() !== label) HEAD.ui.btn.html(label);
+  HEAD.ui.btn.elt.classList.toggle('on', HEAD.on);
+  if (HEAD.ui.status) HEAD.ui.status.html(headStatus(now).replace(/^head: /, ''));
+}
+
 function send(line) {
   if (!S.writer || S.busy) return;
   S.busy = true;
@@ -908,9 +1050,11 @@ function drawAll(now) {
   else fill(SOFT);
   text(armLine(sv), 14, 568);
   textStyle(NORMAL); fill(SOFT);
-  text(S.ok ? 'T-Display: connected' + (M.mirror ? '     left/right flipped' : '') : 'T-Display: ' + (S.err || (SERVER ? 'not connected: click "Connect T-Display" in Setup and testing' : 'not connected: click "Connect T-Display" below')), 14, 590);
+  if (SERVER) { fill(HEAD.on ? color(31, 111, 63) : SOFT); text(headStatus(now), 14, 590); fill(SOFT); }
+  const ty = SERVER ? 612 : 590;
+  text(S.ok ? 'T-Display: connected' + (M.mirror ? '     left/right flipped' : '') : 'T-Display: ' + (S.err || (SERVER ? 'not connected (optional): "Connect T-Display" in Setup and testing' : 'not connected: click "Connect T-Display" below')), 14, ty);
   text(SERVER ? 'keys:  c calibrate   m flip   w wave   1 thumbs up   2 middle finger   h hand distance   space TORQUE OFF'
-              : 'keys:  c calibrate   m flip   w wave   s sat 45 min   z skip 30 s   1 thumbs up   2 middle finger', 14, 612);
+              : 'keys:  c calibrate   m flip   w wave   s sat 45 min   z skip 30 s   1 thumbs up   2 middle finger', 14, ty + 22);
 }
 
 const fmt = v => (v >= 0 ? '+' : '') + v.toFixed(0);
