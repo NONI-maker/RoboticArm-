@@ -20,6 +20,8 @@ Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 - `BunnyHead.ino`: Bluetooth LE alongside USB (and Noam's optional Wi-Fi), answers sent back to the sender, `PING`, mood-driven ears, a 2 s watchdog when the camera goes quiet. The head on the build is a XIAO ESP32-C5.
 - Arm Doctor's Build tab parts list brought up to date on the build laptop's copy.
 - Follow page controls tidied: Start / Stop / Torque OFF on their own row, the five modes as cards grouped by what moves the arm (face, hand, you), only the chosen mode's settings shown, and the Flip buttons, direction check and camera buttons folded into Setup and testing. "Moves" is now "mode" on screen.
+- Demo on the Follow page: ✦ Play demo plays Noam's 3D-model showcase on the real arm and head (asleep in Fold, wakes, hello, moods, looks around, a gentle mantis, buddy again, back to sleep), about 55 s at 1×, ½× by default. In Fold the wrist stays straight (0°), not the model's 60°, which pushed the real head into the arm. Into and out of Fold only through Bunny; Stop demo, Wake up, Pose check (Upright, Bunny, Fold, Mantis) in Setup and testing. The button shows the beat it's on ("■ Stop demo · 2/9 Asleep"), and `[demo]` lines in Chrome's console say why a demo ended. No change to Arm Doctor.
+- `BunnyHead.ino`: `EMOTE <name> still` plays an emote's face and ears without moving J5.
 
 ## Vb11 (December 2026), current
 

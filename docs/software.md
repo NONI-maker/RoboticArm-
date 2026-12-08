@@ -61,12 +61,13 @@ The Follow page makes the arm follow you with the laptop's webcam. Open it from 
 
 **On the page**
 
-The controls under the video, top to bottom: Start / Stop / Torque OFF; **Mode**, five cards grouped by what moves the arm (follows your face: 1–3, follows your hand: 4, you move it: 5) with the settings for the chosen mode under them; and **Setup and testing**, folded away, with the Flip buttons, the direction check and the camera and T-Display buttons.
+The controls under the video, top to bottom: Start following / Play demo / Stop / Torque OFF / Connect head; **Mode**, five cards grouped by what moves the arm (follows your face: 1–3, follows your hand: 4, you move it: 5) with the settings for the chosen mode under them; and **Setup and testing**, folded away, with the Flip buttons, the direction check and the camera and T-Display buttons.
 
 | Control | What it does |
 |---|---|
 | Start following | Locks the arm where it is, glides to the start pose (base facing you, the rest upright), then follows. |
 | Stop | Back to the start pose, holding. |
+| ✦ Play demo (top row) | Plays the 3D model's showcase on the real arm and head (below). It starts following first if needed. While it plays the button reads ■ Stop demo with the beat it's on (e.g. ■ Stop demo · 2/9 Asleep: beat 2 is a short nap in the middle of the story, not the end); once it's asleep at the end, ☀ Wake up. |
 | Torque OFF (or space) | The arm goes limp. |
 | Flip base / Flip head (Setup and testing) | Reverses J1 or J4, live. Saved in `follow_settings.json`. |
 | Where it faces ◀ ▶ (modes 1–4) | Fine-tunes where the base points at you. Saved in the browser. |
@@ -80,7 +81,32 @@ The controls under the video, top to bottom: Start / Stop / Torque OFF; **Mode**
 | Keys | c calibrate the camera, m mirror, w pretend wave, 1 / 2 pretend thumbs-up / middle finger, h (mode 4) your hand's distance now is the middle. |
 | Connect head (top row) | The head over Bluetooth: Chrome lists the heads it can see, pick BunnyHead. About 15 times a second the page sends the mood and where the eyes should look (see [head.md](head.md)), whether or not the arm is following. If the link drops while the page is open, it reconnects by itself every 2 s; after a reload, click again. |
 | Head (Setup and testing) | The head's status, Flip eyes left/right and up/down (saved in the browser), test buttons (Happy, Surprised, Sleepy, Centre) and an ear check (Ears 0 / 5 / 10 / 15). A test pauses the camera's lines for 6 s. |
+| Demo (Setup and testing) | Speed ½× or 1× (saved in the browser, ½× at first) and Pose check: Upright, Bunny, Fold or Mantis. A pose check needs following on, moves to the pose and holds it; ■ End pose check (top row) goes back to following. |
 | Connect T-Display (Setup and testing) | Optional eyes on a LilyGO T-Display-S3 running `follow/TrackEyes/` (Arduino, TFT_eSPI). |
+
+**Demo**
+
+The demo is Noam's showcase from the 3D model (`hardware/viewer/vb11.html`, Play showcase), played on the real arm, with the head's face and ears over Bluetooth. About 55 s at 1×, about 2 minutes at ½×.
+
+| # | Beat | Arm | Face and ears |
+|---|---|---|---|
+| 1 | Settles to sleep | from upright, through Bunny, into Fold | sleepy, ears close slowly |
+| 2 | Asleep | Fold, breathing (the head lifts 4° and back) | sleepy, ears 0 |
+| 3 | Wakes up | Fold → Bunny | surprised (ears pop), eyes up, then idle |
+| 4 | Hello | Bunny, a nod, then a small base wave (±8°) | hello |
+| 5 | Expressive | Bunny, nods with each mood | happy, curious, love |
+| 6 | Looks around | base −25°, +25°, back to 0; the eyes lead each turn | idle, eyes left / right / centre |
+| 7 | Mantis (gentle) | rears up (head pitched forward), 5 small snaps (head ±5°, base ±5°) | angry, ears snap 4 ↔ 18 |
+| 8 | Buddy again | back to Bunny; the head dips for sad | happy, wink, surprised, sad |
+| 9 | Bedtime | Bunny → Fold, then stays asleep, breathing | sleepy, ears close slowly |
+
+- Poses (degrees, page convention): Upright 0 / 0 / 0 / 0, Bunny 0 / −80 / 105 / −26, Fold 0 / −45 / 138 / 0 (the model's Fold with the elbow 2° more open, and the wrist straight instead of bent down 60°: at 60° the real head went into the arm. Breathing only lifts the head from there), Mantis −20 / −25 / 40 / 75. The base angles count from Where it faces. J5 never moves; the pen pick-up and the parts tour stay in the 3D model.
+- Into and out of Fold always goes through Bunny, as in the model, whose fold route is collision-checked: in the beats, Pose check, Stop demo and Stop. Stop from Fold goes to Bunny first, then Arm Doctor glides the arm upright.
+- Each move goes in a straight line between poses (all joints arrive together), at most 30°/s per joint at 1× (the servos do about 35°/s at speed 400). The hello wave and the mantis snaps use the happy move's allowance (base and wrist up to about 50°/s, Arm Doctor at speed 800).
+- The demo starts once Arm Doctor has finished gliding the arm up (its status reads Following). It needs the direction check for J2–J4.
+- While it plays, the page sends the head the demo's own lines (`FACE`, `EARS`, `LOOK`, `EMOTE <name> still`) instead of the camera's `E` lines; they come back when the demo ends or stops. Without the head, the arm plays alone.
+- What the demo did and why it ended (a button, Torque OFF, or following stopping underneath it, e.g. the watchdog when the tab was hidden) shows as `[demo]` lines in Chrome's console (View → Developer → JavaScript Console), and in `DEMO.log`. If following stops, the status line says why.
+- After Bedtime it stays folded, torque on, until Wake up (through Bunny, back to following), Stop or Torque OFF. Arm Doctor's safety rules don't change: if the page closes, the watchdog unfolds it to upright after 10 s.
 
 **Safety in the follow worker** (`_follow` in `arm_doctor.py`)
 - 40% torque limit, speed 400, acceleration 20. Exception: while a happy or angry move plays, the base and wrist (J1, J4) run at speed 800, acceleration 50, and go back to 400 / 20 when it ends.
@@ -95,7 +121,7 @@ The controls under the video, top to bottom: Start / Stop / Torque OFF; **Mode**
 **Settings**
 - `J1_FRONT` = 3091 in `arm_doctor.py`: the base position that faces the person at the laptop on the build desk. `follow_settings.json` can override it (`j1_front`) and the J1 range (`j1_range`).
 - `follow_settings.json` → `sign`: which way each joint turns, set with the direction check and the Flip buttons. On the build arm: J1 −1, J2 −1, J3 +1, J4 −1.
-- Saved in the browser (localStorage): Where it faces, the mode, Hand follow ×, mode 4's starting pose, mirror and the camera calibration.
+- Saved in the browser (localStorage): Where it faces, the mode, Hand follow ×, mode 4's starting pose, mirror, the camera calibration, the head's eye flips and the demo speed.
 
 ## Control interface (for new code)
 

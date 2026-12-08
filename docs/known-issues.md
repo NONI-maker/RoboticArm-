@@ -6,7 +6,7 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 
 - [ ] **J1 safe range in `desk_arm_calibration.json` is invalid.** J1 wrapped past 0/4095 during the sweep. Measured by hand since: 1707–4038 (the Follow page uses this as `J1_SAFE`). Re-run the safe range so the file matches.
 - [x] **Joint directions.** Set with the Follow page's direction check and Flip buttons, saved in `software/follow_settings.json`.
-- [ ] Record a Rest / Fold pose on the real arm and add it to `software/`.
+- [ ] Record a Rest / Fold pose on the real arm and add it to `software/`. (The Follow page's Pose check can now move to Fold.)
 - [ ] Map the model poses (Bunny, Ready, Look…) to servo steps once directions are known.
 
 ## Head
@@ -26,6 +26,9 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 - [x] Mode 4 (follow my hand, IK) and mode 5 (drag the arm) run on the real arm; J4 direction fixed to −1.
 - [ ] On the real arm: the faster happy move, the angry move, Hand follow × above 1, and two hands in view.
 - [x] Head eyes and ears from the camera, over Bluetooth from the Follow page.
+- [ ] The demo on the real arm: Pose check first (Bunny, Fold, Bunny, Mantis, Upright, one at a time), then the demo at ½×, then 1×. The full run is tested with Arm Doctor's fake servos and a fake head; on the real arm, beats 1–3 have run so far (Dec 7).
+- [ ] The 3D model's Fold (head bent down 60°) pushes the real head into the arm. The Follow page's Fold keeps the wrist at 0°; the model's Fold and its collision check should be updated to match.
+- [ ] Upload the head firmware with `EMOTE … still` before playing the demo with the head (older firmware answers "err unknown emote" and the emotes' faces don't play; the `FACE` lines still do).
 
 ## Simulation (idea)
 

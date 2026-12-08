@@ -128,6 +128,7 @@ function setup() {
   t0 = millis() / 1000;
   autoConnect();
   HEAD.flipX = !!settings.headFlipX; HEAD.flipY = !!settings.headFlipY;
+  DEMO.speed = settings.demoSpeed === 1 ? 1 : 0.5;                       // ½× until you pick 1×
   headAuto();
 }
 
@@ -145,6 +146,7 @@ function draw() {
   moodsTick(M, now);
   if (A.stage === 4) handTarget(now);
   if (SERVER && !ARM.on && now - ARM.idleT > 0.5) { ARM.idleT = now; pollIdle(); }   // the real arm, while not following
+  if (SERVER) { demoTick(dt); demoUi(now); }
   armUpdate(A, reading, M, now, dt);
   if (SERVER && ARM.on && now - ARM.lastSend >= 1 / ARM_HZ) { ARM.lastSend = now; armSend(); }
   headTick(now);
@@ -374,9 +376,12 @@ function armUpdate(A, r, M, now, dt) {
     else { g.q4 += 10; g.q1 += (A.stage === 4 ? IK.yaw : A.track[0]) >= 0 ? -25 : 25; }   // then sulks: turned away, head down
   }
   if (A.stage === 5) { const k = solveIK(MAN.r, MAN.z); g = { q1: MAN.yaw, q2: k.q2, q3: k.q3, q4: -(k.q2 + k.q3) }; A.dancing = false; }
+  const dm = demoGoal();                                      // the demo or a pose check has the arm: moods, signs and your face don't move it
+  if (dm) { g = dm.g; A.dancing = dm.fast; }
   g.q1 = constrain(g.q1, -J1_RANGE - 5, J1_RANGE + 5);
+  const pace = dm ? DEMO.speed : 1;                           // the demo's ½ speed slows the limits too
   for (const [k, spd] of [['q1', SPEED_J1], ['q4', SPEED_J4], ['q2', SPEED_POSE], ['q3', SPEED_POSE]]) {
-    const step = spd * dt * (A.dancing && (k === 'q1' || k === 'q4') ? 2.5 : 1);   // the dance may go faster
+    const step = spd * dt * pace * (A.dancing && (k === 'q1' || k === 'q4') ? 2.5 : 1);   // the dance (and the demo's wave and snaps) may go faster
     A.q[k] += constrain(g[k] - A.q[k], -step, step);
   }
 }
@@ -384,13 +389,16 @@ function armUpdate(A, r, M, now, dt) {
 function armLine(sv) {                                        // the status line about the real arm
   if (!SERVER) return `servos 1-4 would get   ${sv.q1}   ${sv.q2}   ${sv.q3}   ${sv.q4}     (arm not connected: dry run)`;
   const d = ARM.reply, nums = o => [1, 2, 3, 4].map(i => (o && o[i] != null ? o[i] : '–')).join('  ');
+  if (clock() - DEMO.noteT < 8) return 'arm: ' + DEMO.note;    // why the demo or a pose check didn't start
   if (ARM.on && d) {
     const hot = Object.values(d.temp || {}), t = hot.length ? `   ${Math.max(...hot)} °C` : '';
     const ref = d.refused ? `   (${d.refused} jumps refused)` : '';
+    const msg = d.msg || 'starting…';
+    if (DEMO.phase) return `arm: ${msg === 'Following' ? demoLabel() : msg + '   ' + demoLabel()}   sent ${nums(d.sent)}   now ${nums(d.pos)}${t}${ref}`;
     const held = A.stage >= 3 && !(signed(2) && signed(3)) ? '   (shoulder + elbow stay upright until the direction check)' : '';
     const ik = A.stage === 4 ? `   hand target: ${Math.round(IK.r)} mm out, ${Math.round(IK.z)} mm up, ${IK.yaw.toFixed(0)}°  (×${IK.gain})`
              : A.stage === 5 ? `   dragged to: ${Math.round(MAN.r)} mm out, ${Math.round(MAN.z)} mm up, base ${MAN.yaw.toFixed(0)}°` : '';
-    return `arm: ${d.msg || 'starting…'}   sent ${nums(d.sent)}   now ${nums(d.pos)}${t}${ref}${held}${ik}`;
+    return `arm: ${msg}   sent ${nums(d.sent)}   now ${nums(d.pos)}${t}${ref}${held}${ik}`;
   }
   if (ARM.on) return 'arm: starting…';
   if (ARM.err) return 'arm: ' + ARM.err;
@@ -580,7 +588,13 @@ async function startFollow() {
   } catch (e) { ARM.err = "Arm Doctor isn't answering"; }
 }
 
-async function stopFollow() {
+async function stopFollow() {          // Stop: from the fold (demo or pose check), out through Bunny first; then Arm Doctor glides it upright
+  if (DEMO.phase && DEMO.phase !== 'wait' && foldish(A.q)) { demoExit(stopFollowNow, 'Stop button'); return; }
+  if (DEMO.phase) demoEnd('Stop button');
+  return stopFollowNow();
+}
+
+async function stopFollowNow() {
   ARM.on = false;
   try {
     await api('follow_stop'); ARM.err = 'Stopping: back to upright…';
@@ -594,6 +608,7 @@ async function stopFollow() {
 }
 
 async function torqueOff() {
+  if (DEMO.phase) demoEnd('Torque OFF');
   ARM.on = false; ARM.locked = false;
   try {
     const d = await api('torque', { on: false });
@@ -613,6 +628,249 @@ function armSend() {
     })
     .catch(() => { ARM.err = "Arm Doctor isn't answering"; })
     .finally(() => { ARM.busy = false; });
+}
+
+// =====================================================================
+//  the demo: Noam's showcase from the 3D model (hardware/viewer/vb11.html), played on the real arm and head.
+//  Arm Doctor still does every move, with the same rules as following; the page only changes where it asks the arm to go.
+// =====================================================================
+const DEMO_POSES = {                                   // his poses, without J5 (the head roll stays straight)
+  upright: { q1: 0, q2: 0, q3: 0, q4: 0 },
+  bunny:   { q1: 0, q2: -80, q3: 105, q4: -26 },
+  fold:    { q1: 0, q2: -45, q3: 138, q4: 0 },         // his Fold with the elbow 2° more open (99 steps inside J3's limit instead of 76) and the
+                                                       // wrist straight (0°) instead of bent down 60°: at 60° the real head went into the arm
+  mantis:  { q1: -20, q2: -25, q3: 40, q4: 75 },
+};
+const POSE_LABEL = { upright: 'Upright', bunny: 'Bunny', fold: 'Fold', mantis: 'Mantis' };
+const DEMO_PEAK = 30;     // deg/s at 1×: the fastest any joint goes in a demo move (the servos manage about 35 at Arm Doctor's speed 400)
+const DEMO_RAMP = 0.2;    // each move speeds up over its first 20% and slows down over its last 20%
+const SNAP = 0.6;         // s for one mantis snap
+const QK = ['q1', 'q2', 'q3', 'q4'];
+const bump = u => (u <= 0 || u >= 1 ? 0 : Math.sin(Math.PI * u));                                    // 0 -> 1 -> 0
+const nods = (n, len, deg) => t => ({ q4: t < n * len ? deg * Math.sin(Math.PI * t / len) ** 2 : 0 });  // the head dips n times
+const breathe = t => ({ q4: -4 * Math.sin(Math.PI * t / 4) ** 2 });                                  // asleep: the head lifts 4° and back every 4 s (never bends further down than Fold)
+const earsDown = t0 => [[t0, 'EARS 6'], [t0 + 0.4, 'EARS 4'], [t0 + 0.8, 'EARS 2'], [t0 + 1.2, 'EARS 0']];   // ears close slowly
+const snapEars = n => Array.from({ length: n }, (_, i) => [[i * SNAP, 'EARS 18'], [i * SNAP + SNAP / 2, 'EARS 4']]).flat();
+
+// a beat = moves ("to": a pose, or a change to the current one) and holds ("hold": seconds, "wig": small moves on top),
+// "say": lines for the head when that part starts ([s, line] = that many seconds later). Times are at 1× speed.
+const DEMO_WAKE = [
+  { hold: 0.6, say: ['FACE idle', 'EARS 8', 'EMOTE surprised still', 'LOOK 0 -0.6'] },    // ears pop, eyes up
+  { to: 'bunny' },
+  { hold: 0.5, say: ['LOOK 0 0'] },
+];
+const DEMO_STEPS = [
+  { name: 'Settles to sleep', segs: [
+    { to: 'upright', say: ['LOOK 0 0', 'FACE idle', 'EARS 8'] },
+    { to: 'bunny', say: ['FACE sleepy'] },
+    { to: 'fold', say: earsDown(0) }] },
+  { name: 'Asleep', segs: [{ hold: 4, wig: breathe }] },
+  { name: 'Wakes up', segs: DEMO_WAKE },
+  { name: 'Hello', segs: [{ hold: 3, fast: true, say: ['FACE hello', 'EMOTE hello still'],          // a nod, then a small wave of the base
+    wig: t => ({ q4: t < 0.8 ? 6 * Math.sin(Math.PI * t / 0.8) ** 2 : 0, q1: t > 0.8 && t < 2.8 ? 8 * Math.sin(TWO_PI * (t - 0.8)) : 0 }) }] },
+  { name: 'Expressive', segs: [
+    { hold: 3, say: ['FACE happy', 'EMOTE happy still'], wig: nods(2, 0.8, 6) },
+    { hold: 3, say: ['FACE curious', 'EMOTE curious still', 'LOOK 0.4 -0.3'], wig: t => ({ q4: -8 * bump(t / 3), q1: 6 * bump(t / 3) }) },
+    { hold: 3, say: ['FACE love', 'EMOTE love still', 'LOOK 0 0'], wig: nods(2, 1.5, 5) }] },
+  { name: 'Looks around', segs: [                                                                   // the eyes lead each turn
+    { hold: 0.3, say: ['FACE idle', 'LOOK -0.9 0'] }, { to: { q1: -25 } }, { hold: 0.5 },
+    { hold: 0.3, say: ['LOOK 0.9 0.1'] }, { to: { q1: 25 } }, { hold: 0.5 },
+    { hold: 0.3, say: ['LOOK 0 -0.3'] }, { to: { q1: 0 } }, { hold: 0.5 }] },
+  { name: 'Mantis (gentle)', segs: [                                                                // rears up, then 5 small snaps
+    { to: 'mantis', say: ['FACE angry', 'EARS 18', 'LOOK 0 0'] },
+    { hold: 5 * SNAP, fast: true, say: snapEars(5),
+      wig: t => { const i = Math.floor(t / SNAP), u = t / SNAP - i; return { q4: -5 * Math.sin(TWO_PI * u), q1: (i % 2 ? 5 : -5) * bump(u) }; } },
+    { hold: 0.6, say: ['EARS 10'] }] },
+  { name: 'Buddy again', segs: [
+    { to: 'bunny', say: ['FACE idle', 'EARS 8'] },
+    { hold: 2.6, say: ['FACE happy', 'EMOTE happy still'], wig: nods(2, 0.8, 6) },
+    { hold: 1.3, say: ['FACE wink'] },
+    { hold: 2, say: ['FACE idle', 'EMOTE surprised still'], wig: t => ({ q4: -6 * bump(t / 0.8) }) },
+    { hold: 3.4, say: ['FACE sad', 'EMOTE sad still', 'LOOK 0 0.5'], wig: t => ({ q4: 12 * bump(t / 3.4) }) }] },     // head dips
+  { name: 'Bedtime', segs: [
+    { to: 'fold', say: ['FACE sleepy', 'LOOK 0 0', ...earsDown(0.6)] },
+    { hold: Infinity, wig: breathe, sleep: true }] },                                               // stays asleep until Wake up
+];
+const DEMO = { phase: '', prog: null, t: 0, say: 0, out: [], after: null, waitT: 0, starting: false, speed: 0.5, pose: '', note: '', noteT: -99, ui: {},
+               beat: -1, log: [] };   // log: what the demo did and why it ended (also in Chrome's console as [demo] lines)
+// phase: '' off · 'wait' Arm Doctor is still gliding the arm up · 'play' the beats, then asleep · 'wake' · 'exit' out through Bunny · 'pose' a pose check
+
+function demoEase(u) {                 // 0..1 -> 0..1: speeds up, steady, slows down
+  const f = DEMO_RAMP;
+  if (u <= 0) return 0;
+  if (u >= 1) return 1;
+  if (u < f) return u * u / (2 * f * (1 - f));
+  if (u > 1 - f) return 1 - (1 - u) * (1 - u) / (2 * f * (1 - f));
+  return (u - f / 2) / (1 - f);
+}
+function moveTime(a, b) { return Math.max(0.4, ...QK.map(k => Math.abs(b[k] - a[k]) / (DEMO_PEAK * (1 - DEMO_RAMP)))); }
+function foldish(q) { return q.q3 > 110 && q.q4 > -24; }    // in the fold or on the way into it (Bunny: elbow 105, wrist -26; Fold: 138, 0)
+function nearBunny(q) { const B = DEMO_POSES.bunny; return Math.abs(q.q2 - B.q2) + Math.abs(q.q3 - B.q3) <= 20 && Math.abs(q.q4 - B.q4) <= 30; }
+function demoRoute(from, to) {        // into and out of the fold only through Bunny, like the 3D model (its fold route is collision-checked)
+  const via = foldish(to) ? !foldish(from) && !nearBunny(from) : foldish(from) && !nearBunny(to);
+  return via ? [{ ...DEMO_POSES.bunny }, to] : [to];
+}
+
+function demoBuild(steps, q0) {        // the beats -> moves and holds on one clock (s at 1×), and the head's lines on the same clock
+  const segs = [], says = [];
+  let t = 0, cur = { ...q0 }, sleepAt = null;
+  steps.forEach((b, bi) => {
+    for (const s of b.segs) {
+      for (const x of s.say || []) { const [dt, line] = typeof x === 'string' ? [0, x] : x; says.push({ t: t + dt, line }); }
+      if (s.to) {
+        const tgt = typeof s.to === 'string' ? { ...DEMO_POSES[s.to] } : { ...cur, ...s.to };
+        for (const wp of demoRoute(cur, tgt)) {
+          const T = moveTime(cur, wp);
+          segs.push({ t0: t, t1: t + T, from: cur, to: wp, beat: bi, name: b.name });
+          t += T; cur = wp;
+        }
+      } else {
+        if (s.sleep) sleepAt = t;
+        segs.push({ t0: t, t1: t + s.hold, from: cur, to: cur, hold: true, wig: s.wig, fast: !!s.fast, beat: bi, name: b.name });
+        t += s.hold;
+      }
+    }
+  });
+  says.sort((a, b) => a.t - b.t);
+  return { segs, says, T: t, sleepAt, beats: steps.length };
+}
+
+function demoAt(P, t) {               // where the program wants the arm at time t (the base before "Where it faces"), and which part it's in
+  const s = P.segs.find(x => t < x.t1) || P.segs[P.segs.length - 1];
+  const e = s.hold ? 1 : demoEase((t - s.t0) / (s.t1 - s.t0)), g = {};
+  for (const k of QK) g[k] = s.from[k] + (s.to[k] - s.from[k]) * e;
+  if (s.wig) { const o = s.wig(t - s.t0); for (const k in o) g[k] += o[k]; }
+  return { g, s };
+}
+
+function demoGoal() {                  // null: following moves the arm as usual
+  if (!DEMO.phase) return null;
+  if (DEMO.phase === 'wait' || !DEMO.prog || !DEMO.prog.segs.length) return { g: { ...A.q }, fast: false };
+  const { g, s } = demoAt(DEMO.prog, DEMO.t);
+  g.q1 += A.face;                                              // the base angles count from "Where it faces"
+  return { g, fast: s.fast };
+}
+
+function demoRun(phase, steps, after = null) {   // start a program from where the arm is now
+  const prog = demoBuild(steps, { q1: A.q.q1 - A.face, q2: A.q.q2, q3: A.q.q3, q4: A.q.q4 });
+  Object.assign(DEMO, { phase, prog, t: 0, say: 0, out: [], after });
+  DEMO.beat = -1;
+  if (!prog.segs.length) { demoEnd(phase === 'exit' ? 'not folded: straight back to following' : 'nothing to do'); if (after) after(); }
+}
+function demoEnd(why) { if (why) demoLog('ended: ' + why); Object.assign(DEMO, { phase: '', prog: null, after: null, out: [], pose: '' }); }
+function demoLog(text) {
+  DEMO.log.push(`${clock().toFixed(1)} s  ${text}`);
+  if (DEMO.log.length > 60) DEMO.log.shift();
+  console.log('[demo] ' + text);
+}
+function demoNote(text) { DEMO.note = text; DEMO.noteT = clock(); }
+function demoAsleep() { return DEMO.phase === 'play' && DEMO.prog.sleepAt != null && DEMO.t >= DEMO.prog.sleepAt; }
+function demoHead() { return DEMO.phase === 'play' || DEMO.phase === 'wake'; }     // the demo has the head (no camera lines)
+function demoReady(what) {
+  if ([2, 3, 4].every(signed)) return true;
+  demoNote(`${what} needs the direction check for J2, J3 and J4 first: open "Setup and testing" below.`);
+  return false;
+}
+
+function demoTick(dt) {
+  if (!DEMO.phase) return;
+  if (!ARM.on) {                                               // following stopped (an error, the watchdog, a hidden tab): so does the demo
+    const why = ARM.err || (ARM.reply && (ARM.reply.error || ARM.reply.msg)) || 'following stopped';
+    demoEnd('following stopped: ' + why); demoNote('The demo stopped because following stopped: ' + why); return;
+  }
+  if (DEMO.phase === 'wait') {                                 // Arm Doctor glides the arm up first; the demo starts once it follows
+    if (ARM.reply && ARM.reply.following && ARM.reply.msg === 'Following') { demoLog(`playing at ${DEMO.speed === 1 ? '1×' : '½×'}`); demoRun('play', DEMO_STEPS); }
+    else if (clock() - DEMO.waitT > 30) { demoEnd('the arm never got to following'); demoNote("The demo didn't start: the arm never got to following. Try again."); }
+    return;
+  }
+  DEMO.t += dt * DEMO.speed;
+  const P = DEMO.prog;
+  while (DEMO.say < P.says.length && P.says[DEMO.say].t <= DEMO.t) demoSay(P.says[DEMO.say++].line);
+  if (DEMO.phase === 'play' || DEMO.phase === 'wake' || DEMO.phase === 'exit') {   // note each new beat
+    const s = demoAt(P, DEMO.t).s, b = demoAsleep() ? 99 : s.beat;
+    if (b !== DEMO.beat) { DEMO.beat = b; demoLog(b === 99 ? 'asleep at the end: waiting for Wake up' : DEMO.phase === 'play' ? `beat ${b + 1}/${P.beats}: ${s.name}` : s.name); }
+  }
+  if (DEMO.t >= P.T) { const after = DEMO.after, ph = DEMO.phase; demoEnd(ph === 'exit' ? 'out of the fold' + (after ? ', now stopping' : ', back to following') : 'awake, back to following'); if (after) after(); }   // wake and exit end; play and pose end in a hold
+}
+
+function demoSay(line) {               // a line for the head, if it's connected (without it, the arm plays alone)
+  if (!HEAD.on) return;
+  const m = /^LOOK (\S+) (\S+)$/.exec(line);
+  if (m) line = `LOOK ${(HEAD.flipX ? -1 : 1) * m[1]} ${(HEAD.flipY ? -1 : 1) * m[2]}`;   // the same eye flips as the camera's
+  if (DEMO.out.length < 20) DEMO.out.push(line);
+}
+
+async function demoPlay() {
+  if (DEMO.phase || DEMO.starting || !demoReady('The demo')) return;
+  demoLog('Play demo pressed' + (ARM.on ? '' : ': starting to follow first'));
+  DEMO.starting = true;
+  try { if (!ARM.on) await startFollow(); }                    // the usual start: Arm Doctor glides the arm up first
+  finally { DEMO.starting = false; }
+  if (!ARM.on) { demoLog("didn't start: following didn't start" + (ARM.err ? ' (' + ARM.err + ')' : '')); return; }
+  DEMO.waitT = clock(); DEMO.phase = 'wait';
+}
+function demoWake() { demoLog('Wake up pressed'); demoRun('wake', [{ name: 'Wakes up', segs: DEMO_WAKE }]); }
+function demoExit(after = null, why = '') {   // Stop demo / End pose check: out of the fold through Bunny, then back to following (or on to after)
+  if (DEMO.phase === 'exit') { if (after) { DEMO.after = after; demoLog(why + ' pressed while leaving: will stop once out of the fold'); } return; }
+  if (!DEMO.phase || DEMO.phase === 'wait') { demoEnd(why + ' pressed'); if (after) after(); return; }
+  demoLog(`${why} pressed during ${demoLabel().replace('  (½ speed)', '')}: ${foldish(A.q) ? 'out of the fold through Bunny' : 'not folded'}, then ${after ? 'stop' : 'back to following'}`);
+  demoRun('exit', foldish(A.q) ? [{ name: 'Leaving the fold', segs: [{ to: 'bunny' }] }] : [], after);
+}
+function demoButton() {                // the button on the control row
+  const p = DEMO.phase;
+  if (!p) demoPlay();
+  else if (p === 'wait') demoEnd('cancelled while starting');
+  else if (demoAsleep()) demoWake();
+  else if (p !== 'exit') demoExit(null, p === 'pose' ? 'End pose check' : 'Stop demo');
+}
+function demoPose(name) {              // Setup and testing → Pose check: move to one pose and hold it
+  if (!ARM.on) { demoNote('Pose check: press "Start following" first.'); return; }
+  if (!ARM.reply || ARM.reply.msg !== 'Following') { demoNote('Pose check: wait until the arm has finished standing up.'); return; }
+  if (!demoReady('Pose check') || DEMO.phase === 'wait' || DEMO.phase === 'exit') return;
+  demoLog('Pose check: ' + POSE_LABEL[name]);
+  demoRun('pose', [{ name: 'Pose check', segs: [{ to: name }, { hold: Infinity }] }]);
+  DEMO.pose = POSE_LABEL[name];
+}
+function demoSpeed(s) { DEMO.speed = s; settings.demoSpeed = s; saveSettings(); }
+
+function demoLabel() {
+  const P = DEMO.prog, sp = DEMO.speed === 1 ? '' : '  (½ speed)';
+  switch (DEMO.phase) {
+    case 'wait': return 'demo: starts once the arm is up and following…';
+    case 'play': {
+      if (demoAsleep()) return 'demo: asleep. "Wake up" unfolds it through Bunny and goes back to following';
+      const s = demoAt(P, DEMO.t).s;
+      return `demo ${s.beat + 1}/${P.beats}: ${s.name}${sp}`;
+    }
+    case 'wake': return `demo: waking up, then back to following${sp}`;
+    case 'exit': return `demo: out of the fold through Bunny, then ${DEMO.after ? 'stopping' : 'back to following'}${sp}`;
+    case 'pose': {
+      const s = demoAt(P, DEMO.t).s;
+      return `pose check: ${DEMO.pose}, ${s.hold ? 'holding' : P.segs.length > 2 && s === P.segs[0] ? 'moving through Bunny' : 'moving'}${sp}`;
+    }
+  }
+  return '';
+}
+
+function demoBeatShort() {             // e.g. "2/9 Asleep", for the button
+  const s = demoAt(DEMO.prog, DEMO.t).s;
+  return `${s.beat + 1}/${DEMO.prog.beats} ${s.name}`;
+}
+
+function demoUi(now) {                 // the button and the Setup row, a few times a second
+  const u = DEMO.ui;
+  if (!u.btn || now - (u.t || 0) < 0.25) return;
+  u.t = now;
+  const p = DEMO.phase;
+  const label = !p ? '✦ Play demo' : p === 'wait' ? '✦ Starting… (click to cancel)' : demoAsleep() ? '☀ Wake up'
+              : p === 'play' ? `■ Stop demo  ·  ${demoBeatShort()}` : p === 'wake' ? '☀ Waking up…' : p === 'exit' ? 'Leaving the demo…' : '■ End pose check';
+  if (u.btn.html() !== label) u.btn.html(label);
+  u.btn.elt.classList.toggle('on', !!p);
+  for (const b of u.sp || []) b.elt.classList.toggle('pick', b.speed === DEMO.speed);
+  if (u.row) {
+    const s = p ? demoLabel() : now - DEMO.noteT < 8 ? DEMO.note : '';
+    if (u.row.html() !== s) u.row.html(s);
+  }
 }
 
 // buttons under the window, and the one-time direction check
@@ -641,6 +899,7 @@ function armControls() {
   // 1. start / stop
   const bar = el('div', 'bar main');
   btn('▶ Start following', bar, startFollow, 'go');
+  DEMO.ui.btn = btn('✦ Play demo', bar, demoButton, 'demo');
   btn('Stop (back to facing you)', bar, stopFollow);
   btn('■ Torque OFF (space)', bar, torqueOff, 'stop');
   HEAD.ui.btn = btn('Connect head (Bluetooth)', bar, connectHead, 'head');
@@ -743,6 +1002,18 @@ function armControls() {
   el('span', 'muted', ht, 'Ears:');
   for (const d of [0, 5, 10, 15]) btn(String(d), ht, () => headCmd('EARS ' + d));
   el('span', 'muted', ht, 'The camera lets go of the head for 6 s. The ears only move when the head gets power from the arm.');
+
+  const dm = el('div', 'opt', setup);
+  el('b', '', dm, 'Demo');
+  el('span', 'muted', dm, 'Speed');
+  DEMO.ui.sp = [[0.5, '½×'], [1, '1×']].map(([s, label]) => { const b = btn(label, dm, () => demoSpeed(s)); b.speed = s; return b; });
+  el('span', 'muted', dm, '  Pose check');
+  for (const k of ['upright', 'bunny', 'fold', 'mantis']) btn(POSE_LABEL[k], dm, () => demoPose(k));
+  DEMO.ui.row = el('span', '', dm, '');
+  const dm2 = el('div', 'opt', setup);
+  el('b', '', dm2, '');
+  el('span', 'muted', dm2, 'Pose check moves to one pose and holds it, while following. "■ End pose check" at the top goes back to following. ' +
+                          'Into and out of Fold always goes through Bunny. The demo plays at ½ speed until you pick 1×. Space = Torque OFF.');
 
   const p = el('div', 'panel', setup);
   el('h3', '', p, 'Direction check (once): needed for mode 3, and for the shoulder and elbow in modes 4 and 5');
@@ -937,6 +1208,7 @@ function headTick(now) {
   if (HEAD.busy) return;
   if (HEAD.queue.length) { headWrite(HEAD.queue.shift()); return; }
   if (now - HEAD.pingT > 2) { HEAD.pingT = now; headWrite('PING'); return; }
+  if (demoHead()) { if (DEMO.out.length) headWrite(DEMO.out.shift()); return; }   // the demo has the head: its lines instead of the camera's
   if (now < HEAD.pauseUntil || now - HEAD.last < 0.9 / HEAD_HZ) return;
   HEAD.last = now;
   const g = HEAD.gaze = headGaze(now);
@@ -967,6 +1239,7 @@ function headStatus(now) {
   const quiet = now - HEAD.replyT > 5 ? '   (no answer for a while)' : '';
   const paused = now < HEAD.pauseUntil ? `   test: camera back in ${Math.ceil(HEAD.pauseUntil - now)} s` : '';
   const m = /face (\w+)/.exec(HEAD.reply);
+  if (demoHead()) return `head: connected (Bluetooth)${m ? '  ·  face ' + m[1] : ''}   the demo has the head${quiet}`;
   return `head: connected (Bluetooth)${m ? '  ·  face ' + m[1] : ''}   eyes ${HEAD.gaze[0].toFixed(2)} ${HEAD.gaze[1].toFixed(2)}${paused}${quiet}`;
 }
 

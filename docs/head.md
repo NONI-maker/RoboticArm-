@@ -77,6 +77,7 @@ E <mood> <gx> <gy>        e.g.  E happy 0.12 -0.30
 
 - No line for 2 s (`LINK_TIMEOUT`): the eyes wander on their own and the ears go back to rest.
 - A manual command (`FACE`, `EMOTE`, `EARS`, `ROLL`, `LOOK`, `CENTER`) takes over until the camera's next line. The Follow page's head test buttons pause the camera for 6 s for this.
+- During the Follow page's demo the page sends no `E` lines; it sends the demo's own `FACE`, `EARS`, `LOOK` and `EMOTE <name> still` lines (see [software.md](software.md), Demo).
 
 ### Bluetooth link
 
@@ -96,6 +97,7 @@ Incoming lines go through a queue to the main loop, so Bluetooth never runs a co
 |---|---|
 | `FACE <name>` | idle happy hello curious sleepy surprised sad focus wink angry love |
 | `EMOTE <name>` | face + ears + roll together: hello happy curious surprised sad sleepy love |
+| `EMOTE <name> still` | the same, face and ears only: J5 stays where it is (the Follow page's demo uses this) |
 | `EARS <deg>` | ear spread, 0 (closed) .. `EAR_MAX` |
 | `ROLL <deg>` | head roll, −`ROLL_LIMIT` .. +`ROLL_LIMIT` (0 = straight) |
 | `LOOK <gx> <gy>` / `LOOK off` | where the eyes look / wander on their own |

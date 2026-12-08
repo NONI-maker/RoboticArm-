@@ -23,6 +23,7 @@
   Commands (send with a newline)
     FACE <name>        idle happy hello curious sleepy surprised sad focus wink angry love
     EMOTE <name>       face + ears + roll together: hello happy curious surprised sad sleepy love
+    EMOTE <name> still the same, face and ears only: J5 roll stays put (the Follow page's demo uses this)
     EARS <deg>         ear spread, 0 (closed) .. EAR_MAX
     ROLL <deg>         head roll, -ROLL_LIMIT .. +ROLL_LIMIT (0 = straight)
     LOOK <gx> <gy>     where the eyes look, -1..1 each (LOOK off = wander on its own)
@@ -375,8 +376,11 @@ void handle(String line) {
   if (cmd == "FACE" || cmd == "EMOTE" || cmd == "EARS" || cmd == "ROLL" || cmd == "LOOK" || cmd == "CENTER") { camLink = false; camMood = ""; }   // you're in charge until the camera's next line
   if (cmd == "FACE") { int f = findFace(arg); if (f < 0) { reply("err unknown face"); return; }
     emote = -1; face = baseFace = (Face)f; reply("ok face " + arg); }
-  else if (cmd == "EMOTE") { int i = findEmote(arg.c_str()); if (i < 0) { reply("err unknown emote"); return; }
-    startEmote(i, true); reply("ok emote " + arg); }
+  else if (cmd == "EMOTE") {                                         // EMOTE <name> [still]: still = face and ears only, J5 stays put
+    bool still = false; int sp2 = arg.indexOf(' ');
+    if (sp2 > 0) { still = arg.substring(sp2 + 1).equalsIgnoreCase("still"); arg = arg.substring(0, sp2); }
+    int i = findEmote(arg.c_str()); if (i < 0) { reply("err unknown emote"); return; }
+    startEmote(i, !still); reply("ok emote " + arg + (still ? " still" : "")); }
   else if (cmd == "EARS") { emote = -1; earSpeed = EAR_SPEED; earGoal = clampf(arg.toFloat(), 0, EAR_MAX); reply(fmt("ok ears %.1f", earGoal)); }
   else if (cmd == "ROLL") { emote = -1; rollGoal = clampf(arg.toFloat(), -ROLL_LIMIT, ROLL_LIMIT); reply(fmt("ok roll %.1f", rollGoal)); }
   else if (cmd == "LOOK") { if (arg.equalsIgnoreCase("off")) { lookFixed = false; reply("ok look off"); return; }
@@ -396,7 +400,7 @@ void handle(String line) {
     lookTX = clampf(gx, -1, 1); lookTY = clampf(gy, -1, 1); lookFixed = true;
     lastE = millis(); camLink = true;
   }
-  else if (cmd == "HELP") reply("FACE name | EMOTE name | EARS deg | ROLL deg | LOOK gx gy | LOOK off | CENTER | STATUS | PING");
+  else if (cmd == "HELP") reply("FACE name | EMOTE name [still] | EARS deg | ROLL deg | LOOK gx gy | LOOK off | CENTER | STATUS | PING");
   else reply("err unknown command (HELP)");
 }
 
