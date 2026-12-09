@@ -40,6 +40,18 @@ const SIGN_HOLD = 0.3;        // seconds a sign has to be held before it counts
 const HAPPY_SIGN_FOR = 2.5, ANGRY_SIGN_FOR = 3;   // how long the mood lasts after you drop your hand
 const STRAIGHT = 1.2, FOLDED = 1.0;   // fingertip-to-wrist vs knuckle-to-wrist: about 1.35 for a straight finger, 0.6 folded
 
+// body poses ("React to poses", modes 1-3). Distances are in shoulder-widths, measured from the middle of your shoulders,
+// so they work whether you sit closer or farther. [enter, stay]: a pose is easier to stay in than to get into.
+const POSE_HOLD = 0.4;           // seconds a pose has to be held before the arm reacts
+const POSE_LET_GO = 1.0;         // seconds without it before the arm lets go (also when you leave the picture)
+const POSE_PAUSE = 1.0;          // seconds after a reaction ends before a new one may start
+const POSE_CONF = 0.3;           // a body point counts above this confidence (0..1)
+const POSE_UP = [0.10, -0.15];   // a wrist is "up" this far above your nose...
+const POSE_ELBOW_UP = [0.20, 0.05];   // ...or, when the wrist is out of the picture, its elbow this far above its shoulder
+const POSE_FACE = [0.55, 0.75];  // hands over face: each wrist (or hand) at most this far from your nose
+const POSE_CROSS = [0.05, -0.05];     // arms crossed: each wrist this far past your middle, on the other arm's side
+const POSE_SLOW_FPS = 20;        // three trackers under this many frames a second for 5 s: hand tracking pauses
+
 // his arm (Bunny Arm): mm, degrees; servos 1-4 from the base up. Every horn was fitted at 2048 with the arm
 // straight up and facing forward, so 0 deg = 2048 on every joint.
 // Angles: q1 0 = the base faces you (Arm Doctor's J1_FRONT), + = the arm turns to its own left;
@@ -82,6 +94,9 @@ const INK = 20, SOFT = 140, RED = [215, 38, 30], BG = [236, 235, 230], PANEL = [
 let video, faceMesh, faces = [], small, prevCells = null;
 let handPose, hands = [], handLinks = [];
 const SIGN = { cand: '', since: 0, code: '', fake: '', fakeUntil: 0 };
+const POSE = { model: null, loading: false, ready: false, running: false, err: '', bodies: [], bodyT: -9, links: [],
+               raw: { pose: '' }, cand: '', since: 0, active: '', seenT: -9, endT: -9, fake: '', fakeUntil: 0,
+               fps: 60, slowSince: -1, handsPaused: false, reachQ1: 0, reach0: 0, ui: {} };
 let face = null, faceT = -9;          // your face, smoothed: {x, y, w} in video pixels
 let reading = null;
 let skew = 0, fakeUntil = 0, t0 = 0, lastNow = null;
@@ -146,7 +161,7 @@ function draw() {
   moodsTick(M, now);
   if (A.stage === 4) handTarget(now);
   if (SERVER && !ARM.on && now - ARM.idleT > 0.5) { ARM.idleT = now; pollIdle(); }   // the real arm, while not following
-  if (SERVER) { demoTick(dt); demoUi(now); }
+  if (SERVER) { poseTick(now); demoTick(dt); demoUi(now); poseUi(now); }
   armUpdate(A, reading, M, now, dt);
   if (SERVER && ARM.on && now - ARM.lastSend >= 1 / ARM_HZ) { ARM.lastSend = now; armSend(); }
   headTick(now);
@@ -248,6 +263,137 @@ function signMood(M, s, now) {
     M.holdUntil = now + ANGRY_SIGN_FOR;
     M.banner = ['How', 'rude!']; M.bannerUntil = now + ANGRY_SIGN_FOR;
   }
+}
+
+// =====================================================================
+//  body poses: one hand up, hands over face, arms crossed, both hands up (ml5 bodyPose, only while "React to poses" is on)
+// =====================================================================
+const POSE_NAMES = { reach: 'one hand up', hide: 'hands over face', mantis: 'arms crossed', stretch: 'both hands up' };
+
+function poseWanted() { return SERVER && !!settings.poseReact && A.stage >= 1 && A.stage <= 3; }
+
+function poseTrack(now) {              // body tracking runs only while it's wanted; hand tracking pauses if three trackers are too slow
+  const want = poseWanted();
+  if (want && !POSE.model && !POSE.loading) {
+    POSE.loading = true;
+    try {
+      POSE.model = ml5.bodyPose('MoveNet', { modelType: 'SINGLEPOSE_LIGHTNING', flipped: true }, () => {
+        POSE.loading = false; POSE.ready = true;
+        try { POSE.links = POSE.model.getConnections(); } catch (e) { POSE.links = []; }
+      });
+      if (POSE.model && POSE.model.ready && POSE.model.ready.catch) POSE.model.ready.catch(e => { POSE.loading = false; POSE.err = 'body tracking failed to load: ' + e; });
+    } catch (e) { POSE.loading = false; POSE.err = 'body tracking failed to load: ' + e; }
+  }
+  if (want && POSE.ready && !POSE.running) { POSE.model.detectStart(video, r => { POSE.bodies = r; POSE.bodyT = clock(); }); POSE.running = true; }
+  if (!want && POSE.running) { POSE.model.detectStop(); POSE.running = false; POSE.bodies = []; }
+  POSE.fps = POSE.fps * 0.95 + frameRate() * 0.05;
+  if (POSE.running && POSE.fps < POSE_SLOW_FPS) {
+    if (POSE.slowSince < 0) POSE.slowSince = now;
+    else if (now - POSE.slowSince > 5 && !POSE.handsPaused) { handPose.detectStop(); hands = []; POSE.handsPaused = true; }
+  } else POSE.slowSince = -1;
+  if (!want && POSE.handsPaused) { handPose.detectStart(video, r => { hands = r; }); POSE.handsPaused = false; }
+}
+
+function bodyPoint(b, name) { const p = b && b[name]; return p && p.confidence >= POSE_CONF ? p : null; }
+
+function poseRead(now) {               // which pose you're in right now ('' = none), and the numbers behind it
+  const b = POSE.running && now - POSE.bodyT < 1 && POSE.bodies.length ? POSE.bodies[0] : null;
+  const ls = bodyPoint(b, 'left_shoulder'), rs = bodyPoint(b, 'right_shoulder');
+  if (!ls || !rs) return { pose: '', seen: !!b, why: b ? 'shoulders not clear' : 'no body' };
+  const sw = Math.hypot(ls.x - rs.x, ls.y - rs.y);
+  if (sw < 20) return { pose: '', seen: true, why: 'too far away' };
+  const cx = (ls.x + rs.x) / 2, cy = (ls.y + rs.y) / 2;
+  const U = p => ({ x: (p.x - cx) / sw, y: (p.y - cy) / sw });             // shoulder-widths from the middle of the shoulders, + = down
+  const nose = bodyPoint(b, 'nose');
+  const head = nose ? U(nose) : { x: 0, y: -0.6 };                         // hands over your face can hide the nose: estimate it
+  const side = (s, sh) => {
+    const el = bodyPoint(b, s + '_elbow'), wr = bodyPoint(b, s + '_wrist');
+    return { sh: U(sh), el: el && U(el), wr: wr && U(wr), at: wr || el };   // at: where the hand is, in video pixels
+  };
+  const L = side('left', ls), R = side('right', rs);
+  const k = name => (name === POSE.active || name === POSE.cand ? 1 : 0);   // 1: the looser "stay" limits
+  const up = (S, i) => S.wr ? head.y - S.wr.y > POSE_UP[i] : !!S.el && S.sh.y - S.el.y > POSE_ELBOW_UP[i];
+  const low = S => !up(S, 1) && (!S.wr || S.wr.y > -0.1);
+  const near = (p, i) => !!p && Math.hypot(p.x - head.x, p.y - head.y) < POSE_FACE[i];
+  const handsAtFace = i => hands.filter(h => {                           // the hand tracker as a second opinion: two hands at your face
+    const n = h.keypoints.length; let x = 0, y = 0;
+    for (const p of h.keypoints) { x += p.x; y += p.y; }
+    return Math.hypot((x / n - cx) / sw - head.x, (y / n - cy) / sw - head.y) < POSE_FACE[i] + 0.15;
+  }).length >= 2;
+  const crossed = (S, i) => !!S.wr && S.wr.x * Math.sign(S.sh.x) < -POSE_CROSS[i] && S.wr.y > (i ? 0 : 0.15) && S.wr.y < 2.2
+                            && (i || !S.el || Math.abs(S.el.x) > Math.abs(S.wr.x));
+  const out = { seen: true, sw, head, L, R, face: faces.length > 0 };
+  let pose = '';
+  if ((near(L.wr, k('hide')) && near(R.wr, k('hide'))) || handsAtFace(k('hide'))) pose = 'hide';
+  else if (up(L, k('stretch')) && up(R, k('stretch'))) pose = 'stretch';
+  else if (up(L, k('reach')) && low(R)) { pose = 'reach'; out.hand = L.at; }
+  else if (up(R, k('reach')) && low(L)) { pose = 'reach'; out.hand = R.at; }
+  else if (crossed(L, k('mantis')) && crossed(R, k('mantis'))) pose = 'mantis';
+  out.pose = pose;
+  return out;
+}
+
+function poseReachQ1(hand) {           // the base angle that points toward your raised hand: at least 30° from facing you
+  const base = A.track[0];
+  if (!hand) return constrain(base + 30, -J1_RANGE, J1_RANGE);
+  const fx = hand.x / video.width * 1000, fy = hand.y / video.height * 1000;
+  const [ah] = bearing(A, M.mirror ? 1000 - fx : fx, fy);
+  const at = (ah - A.cal[0]) * FOLLOW, dir = Math.sign(at - base) || 1;
+  return constrain(base + dir * Math.max(30, Math.abs(at - base)), -J1_RANGE, J1_RANGE);
+}
+
+function poseTick(now) {               // a pose held 0.4 s starts a reaction; 1 s without it lets go
+  poseTrack(now);
+  if (!poseWanted()) { if (POSE.active) poseLetGo('React to poses is off here'); POSE.cand = ''; POSE.raw = { pose: '' }; return; }
+  let r;
+  if (now < POSE.fakeUntil) {          // a pretend pose (keys 6-9)
+    const f = face ? { x: face.x, y: face.y } : { x: video.width / 2, y: video.height / 3 };
+    r = { pose: POSE.fake, seen: true, fake: true, hand: POSE.fake === 'reach' ? { x: f.x + 0.15 * video.width, y: f.y - 0.1 * video.height } : null };
+  } else r = poseRead(now);
+  POSE.raw = r;
+  if (r.pose !== POSE.cand) { POSE.cand = r.pose; POSE.since = now; }
+  if (POSE.active) {
+    if (r.pose === POSE.active) {
+      POSE.seenT = now;
+      if (r.pose === 'reach' && r.hand) POSE.reachQ1 += (poseReachQ1(r.hand) - POSE.reachQ1) * 0.15;   // follows your hand, smoothly
+    } else if (r.pose && now - POSE.since >= POSE_HOLD) poseStart(r.pose, r, now);          // straight into another pose
+    else if (now - POSE.seenT > POSE_LET_GO) poseLetGo('pose dropped');
+  } else if (r.pose && now - POSE.since >= POSE_HOLD && now - POSE.endT >= POSE_PAUSE) poseStart(r.pose, r, now);
+}
+
+function poseCanMove() {               // why the arm can't react right now ('' = it can)
+  if (!ARM.on) return 'watch only: press "Start following" to make the arm react';
+  if (!ARM.reply || ARM.reply.msg !== 'Following') return 'the arm is still getting ready';
+  if (![2, 3, 4].every(signed)) return 'the arm needs the direction check for J2–J4 to react';
+  if (DEMO.phase === 'exit') return 'the arm is leaving the fold first';
+  if (DEMO.phase && DEMO.phase !== 'react' && DEMO.phase !== 'unreact') return 'not during the demo or a pose check';
+  return '';
+}
+
+function poseStart(name, r, now) {
+  POSE.active = name; POSE.seenT = now;
+  const why = poseCanMove();
+  demoLog(`pose: ${POSE_NAMES[name]}${r.fake ? ' (pretend)' : ''}${why ? ' (' + why + ')' : ''}`);
+  if (!why) reactStart(name, r);
+}
+
+function poseLetGo(why) {
+  const was = POSE.active;
+  POSE.active = ''; POSE.endT = clock();
+  if (DEMO.phase === 'react') reactEnd(`${POSE_NAMES[was]}: ${why}`);
+}
+
+function poseStatus(now) {             // the line under the video
+  if (!poseWanted()) return '';
+  if (POSE.err) return 'pose: ' + POSE.err;
+  if (!POSE.ready && now >= POSE.fakeUntil) return 'pose: loading body tracking…';
+  const r = POSE.raw, paused = POSE.handsPaused ? '   (hand tracking paused to keep up)' : '';
+  if (POSE.active) {
+    const why = DEMO.phase === 'react' ? '' : poseCanMove();
+    return `pose: ${POSE_NAMES[POSE.active]}${why ? '   (' + why + ')' : ' → ' + REACT_DOING[POSE.active]}${paused}`;
+  }
+  if (r.pose) return `pose: ${POSE_NAMES[r.pose]}   (${Math.max(0, POSE_HOLD - (now - POSE.since)).toFixed(1)} s more)${paused}`;
+  return `pose: none${r.seen === false ? '   (no body in view)' : r.why ? '   (' + r.why + ')' : ''}${paused}`;
 }
 
 // =====================================================================
@@ -379,7 +525,7 @@ function armUpdate(A, r, M, now, dt) {
   const dm = demoGoal();                                      // the demo or a pose check has the arm: moods, signs and your face don't move it
   if (dm) { g = dm.g; A.dancing = dm.fast; }
   g.q1 = constrain(g.q1, -J1_RANGE - 5, J1_RANGE + 5);
-  const pace = dm ? DEMO.speed : 1;                           // the demo's ½ speed slows the limits too
+  const pace = dm ? demoPace() : 1;                           // the demo's ½ speed slows the limits too
   for (const [k, spd] of [['q1', SPEED_J1], ['q4', SPEED_J4], ['q2', SPEED_POSE], ['q3', SPEED_POSE]]) {
     const step = spd * dt * pace * (A.dancing && (k === 'q1' || k === 'q4') ? 2.5 : 1);   // the dance (and the demo's wave and snaps) may go faster
     A.q[k] += constrain(g[k] - A.q[k], -step, step);
@@ -641,7 +787,8 @@ const DEMO_POSES = {                                   // his poses, without J5 
                                                        // wrist straight (0°) instead of bent down 60°: at 60° the real head went into the arm
   mantis:  { q1: -20, q2: -25, q3: 40, q4: 75 },
 };
-const POSE_LABEL = { upright: 'Upright', bunny: 'Bunny', fold: 'Fold', mantis: 'Mantis' };
+const POSE_LABEL = { upright: 'Upright', bunny: 'Bunny', fold: 'Fold', mantis: 'Mantis',
+                     reachL: 'Reach (its right)', reachR: 'Reach (its left)', hide: 'Hide', angry: 'Mantis, facing you', stretch: 'Stretch up' };
 const DEMO_PEAK = 30;     // deg/s at 1×: the fastest any joint goes in a demo move (the servos manage about 35 at Arm Doctor's speed 400)
 const DEMO_RAMP = 0.2;    // each move speeds up over its first 20% and slows down over its last 20%
 const SNAP = 0.6;         // s for one mantis snap
@@ -708,7 +855,7 @@ function foldish(q) { return q.q3 > 110 && q.q4 > -24; }    // in the fold or on
 function nearBunny(q) { const B = DEMO_POSES.bunny; return Math.abs(q.q2 - B.q2) + Math.abs(q.q3 - B.q3) <= 20 && Math.abs(q.q4 - B.q4) <= 30; }
 function demoRoute(from, to) {        // into and out of the fold only through Bunny, like the 3D model (its fold route is collision-checked)
   const via = foldish(to) ? !foldish(from) && !nearBunny(from) : foldish(from) && !nearBunny(to);
-  return via ? [{ ...DEMO_POSES.bunny }, to] : [to];
+  return via ? [{ ...DEMO_POSES.bunny, q1: foldish(to) ? to.q1 : from.q1 }, to] : [to];   // the base stays where it is on the way
 }
 
 function demoBuild(steps, q0) {        // the beats -> moves and holds on one clock (s at 1×), and the head's lines on the same clock
@@ -765,7 +912,8 @@ function demoLog(text) {
 }
 function demoNote(text) { DEMO.note = text; DEMO.noteT = clock(); }
 function demoAsleep() { return DEMO.phase === 'play' && DEMO.prog.sleepAt != null && DEMO.t >= DEMO.prog.sleepAt; }
-function demoHead() { return DEMO.phase === 'play' || DEMO.phase === 'wake'; }     // the demo has the head (no camera lines)
+function demoHead() { return ['play', 'wake', 'react', 'unreact'].includes(DEMO.phase); }   // the demo or a pose reaction has the head (no camera lines)
+function demoPace() { return DEMO.phase === 'react' || DEMO.phase === 'unreact' ? 1 : DEMO.speed; }   // pose reactions always go at 1×
 function demoReady(what) {
   if ([2, 3, 4].every(signed)) return true;
   demoNote(`${what} needs the direction check for J2, J3 and J4 first: open "Setup and testing" below.`);
@@ -776,21 +924,22 @@ function demoTick(dt) {
   if (!DEMO.phase) return;
   if (!ARM.on) {                                               // following stopped (an error, the watchdog, a hidden tab): so does the demo
     const why = ARM.err || (ARM.reply && (ARM.reply.error || ARM.reply.msg)) || 'following stopped';
-    demoEnd('following stopped: ' + why); demoNote('The demo stopped because following stopped: ' + why); return;
+    const what = DEMO.phase === 'react' || DEMO.phase === 'unreact' ? 'The pose reaction' : 'The demo';
+    demoEnd('following stopped: ' + why); demoNote(`${what} stopped because following stopped: ${why}`); return;
   }
   if (DEMO.phase === 'wait') {                                 // Arm Doctor glides the arm up first; the demo starts once it follows
     if (ARM.reply && ARM.reply.following && ARM.reply.msg === 'Following') { demoLog(`playing at ${DEMO.speed === 1 ? '1×' : '½×'}`); demoRun('play', DEMO_STEPS); }
     else if (clock() - DEMO.waitT > 30) { demoEnd('the arm never got to following'); demoNote("The demo didn't start: the arm never got to following. Try again."); }
     return;
   }
-  DEMO.t += dt * DEMO.speed;
+  DEMO.t += dt * demoPace();
   const P = DEMO.prog;
   while (DEMO.say < P.says.length && P.says[DEMO.say].t <= DEMO.t) demoSay(P.says[DEMO.say++].line);
   if (DEMO.phase === 'play' || DEMO.phase === 'wake' || DEMO.phase === 'exit') {   // note each new beat
     const s = demoAt(P, DEMO.t).s, b = demoAsleep() ? 99 : s.beat;
     if (b !== DEMO.beat) { DEMO.beat = b; demoLog(b === 99 ? 'asleep at the end: waiting for Wake up' : DEMO.phase === 'play' ? `beat ${b + 1}/${P.beats}: ${s.name}` : s.name); }
   }
-  if (DEMO.t >= P.T) { const after = DEMO.after, ph = DEMO.phase; demoEnd(ph === 'exit' ? 'out of the fold' + (after ? ', now stopping' : ', back to following') : 'awake, back to following'); if (after) after(); }   // wake and exit end; play and pose end in a hold
+  if (DEMO.t >= P.T) { const after = DEMO.after, ph = DEMO.phase; demoEnd(ph === 'exit' ? 'out of the fold' + (after ? ', now stopping' : ', back to following') : ph === 'unreact' ? 'pose reaction over, back to following' : 'awake, back to following'); if (after) after(); }   // wake and exit end; play and pose end in a hold
 }
 
 function demoSay(line) {               // a line for the head, if it's connected (without it, the arm plays alone)
@@ -814,10 +963,11 @@ function demoExit(after = null, why = '') {   // Stop demo / End pose check: out
   if (DEMO.phase === 'exit') { if (after) { DEMO.after = after; demoLog(why + ' pressed while leaving: will stop once out of the fold'); } return; }
   if (!DEMO.phase || DEMO.phase === 'wait') { demoEnd(why + ' pressed'); if (after) after(); return; }
   demoLog(`${why} pressed during ${demoLabel().replace('  (½ speed)', '')}: ${foldish(A.q) ? 'out of the fold through Bunny' : 'not folded'}, then ${after ? 'stop' : 'back to following'}`);
-  demoRun('exit', foldish(A.q) ? [{ name: 'Leaving the fold', segs: [{ to: 'bunny' }] }] : [], after);
+  demoRun('exit', foldish(A.q) ? [{ name: 'Leaving the fold', segs: [{ to: { ...DEMO_POSES.bunny, q1: A.q.q1 - A.face } }] }] : [], after);
 }
 function demoButton() {                // the button on the control row
   const p = DEMO.phase;
+  if (p === 'react' || p === 'unreact') { POSE.active = ''; POSE.endT = clock(); demoExit(() => demoPlay(), 'Play demo'); return; }   // a pose reaction gives way to the demo
   if (!p) demoPlay();
   else if (p === 'wait') demoEnd('cancelled while starting');
   else if (demoAsleep()) demoWake();
@@ -828,10 +978,70 @@ function demoPose(name) {              // Setup and testing → Pose check: move
   if (!ARM.reply || ARM.reply.msg !== 'Following') { demoNote('Pose check: wait until the arm has finished standing up.'); return; }
   if (!demoReady('Pose check') || DEMO.phase === 'wait' || DEMO.phase === 'exit') return;
   demoLog('Pose check: ' + POSE_LABEL[name]);
-  demoRun('pose', [{ name: 'Pose check', segs: [{ to: name }, { hold: Infinity }] }]);
+  demoRun('pose', [{ name: 'Pose check', segs: [{ to: DEMO_POSES[name] ? name : reactPose(name, A.track[0]) }, { hold: Infinity }] }]);
   DEMO.pose = POSE_LABEL[name];
 }
 function demoSpeed(s) { DEMO.speed = s; settings.demoSpeed = s; saveSettings(); }
+
+// =====================================================================
+//  pose reactions: the arm goes all the way into its own pose while you hold yours (the demo's engine, at 1×)
+// =====================================================================
+const REACT_DOING = { reach: 'reaching toward your hand', hide: 'hiding', mantis: 'angry mantis', stretch: 'stretching all the way up' };
+const MANTIS_CYCLE = 5 * SNAP + 1.5;   // s: 5 snaps, then a short rest, again and again while you keep your arms crossed
+
+function reactPose(name, base) {       // the arm's pose for a reaction; base = the base angle facing you (before "Where it faces")
+  switch (name) {
+    case 'reach':   return { q1: POSE.reachQ1, q2: 10, q3: 0, q4: -25 };            // toward your hand, leaning 10°, looking up
+    case 'reachL':  return { q1: constrain(base - 35, -J1_RANGE, J1_RANGE), q2: 10, q3: 0, q4: -25 };
+    case 'reachR':  return { q1: constrain(base + 35, -J1_RANGE, J1_RANGE), q2: 10, q3: 0, q4: -25 };
+    case 'hide':    return { ...DEMO_POSES.fold, q1: base };                           // through Bunny, wrist 0°
+    case 'mantis': case 'angry': return { ...DEMO_POSES.mantis, q1: base };          // facing you
+    case 'stretch': return { q1: base, q2: 0, q3: 0, q4: -25 };                      // straight up, looking up
+  }
+  return { ...UPRIGHT, q1: base };
+}
+
+function reactStart(name, r) {
+  const base = A.track[0];
+  let segs;
+  if (name === 'reach') {
+    POSE.reachQ1 = POSE.reach0 = poseReachQ1(r.hand);
+    const dir = Math.sign(POSE.reach0 - base) || 1;
+    segs = [{ to: reactPose('reach', base), say: ['FACE curious', 'EARS 18', 'EMOTE curious still', `LOOK ${0.6 * dir} -0.6`] },
+            { hold: Infinity, wig: t => ({ q1: POSE.reachQ1 - POSE.reach0, q4: -3 * Math.sin(Math.PI * t / 1.2) ** 2 }) }];   // follows your hand, a little bob
+  } else if (name === 'hide') {
+    segs = [{ to: reactPose('hide', base), say: ['FACE sleepy', 'LOOK 0 0', ...earsDown(0.3)] }, { hold: Infinity }];
+  } else if (name === 'mantis') {
+    const ears = [];
+    for (let c = 0; c < 40; c++) {                                 // about 3 minutes of snapping ears
+      for (const [t, line] of snapEars(5)) ears.push([c * MANTIS_CYCLE + t, line]);
+      ears.push([c * MANTIS_CYCLE + 5 * SNAP, 'EARS 12']);
+    }
+    segs = [{ to: reactPose('mantis', base), say: ['FACE angry', 'EARS 18', 'LOOK 0 0'] },
+            { hold: Infinity, fast: true, say: ears, wig: t => {
+              const c = t % MANTIS_CYCLE;
+              if (c >= 5 * SNAP) return {};
+              const i = Math.floor(c / SNAP), u = c / SNAP - i;
+              return { q4: -5 * Math.sin(TWO_PI * u), q1: (i % 2 ? 5 : -5) * bump(u) };
+            } }];
+  } else {
+    segs = [{ to: reactPose('stretch', base), say: ['FACE happy', 'EARS 20', 'EMOTE happy still', 'LOOK 0 -0.7'] },
+            { hold: Infinity, wig: t => ({ q4: -3 * Math.sin(Math.PI * t / 1.5) ** 2 }) }];
+  }
+  demoRun('react', [{ name: POSE_NAMES[name], segs }]);
+  DEMO.react = name;
+}
+
+function reactEnd(why) {               // back to the mode's own stance (upright, or Bunny in mode 3), then following takes over
+  const name = DEMO.react, base = A.track[0];
+  const stance = A.stage === 3 ? { ...BUNNY, q1: base } : { ...UPRIGHT, q1: base };
+  const segs = name === 'hide'                                    // peekaboo! (out of the fold through Bunny, if it got there)
+    ? [{ hold: 0.3, say: ['FACE idle', 'EARS 8', 'EMOTE surprised still', 'LOOK 0 -0.6', [1.2, 'LOOK 0 0']] }, { to: stance }]
+    : [{ to: stance, say: ['FACE idle', 'EARS 8', 'LOOK 0 0'] }];
+  demoLog('let go: ' + why);
+  demoRun('unreact', [{ name: 'back to following', segs }]);
+  DEMO.react = name;
+}
 
 function demoLabel() {
   const P = DEMO.prog, sp = DEMO.speed === 1 ? '' : '  (½ speed)';
@@ -848,8 +1058,30 @@ function demoLabel() {
       const s = demoAt(P, DEMO.t).s;
       return `pose check: ${DEMO.pose}, ${s.hold ? 'holding' : P.segs.length > 2 && s === P.segs[0] ? 'moving through Bunny' : 'moving'}${sp}`;
     }
+    case 'react': return `pose: ${POSE_NAMES[DEMO.react]} → ${REACT_DOING[DEMO.react]}`;
+    case 'unreact': return `pose: ${POSE_NAMES[DEMO.react]} dropped → ${DEMO.react === 'hide' ? 'peekaboo, then ' : ''}back to following`;
   }
   return '';
+}
+
+function poseUi(now) {                 // the switch and the Setup numbers, a few times a second
+  const u = POSE.ui;
+  if (!u.sw || now - (u.t || 0) < 0.25) return;
+  u.t = now;
+  const on = !!settings.poseReact, label = `React to poses: ${on ? 'on' : 'off'}`;
+  if (u.sw.html() !== label) u.sw.html(label);
+  u.sw.elt.classList.toggle('pick', on);
+  const txt = 'Hold one hand up, hands over your face, arms crossed, or both hands up, and the arm goes all the way into its own pose; ' +
+              'about 1 s after you drop it, it comes back.' + (A.stage < 3 ? ' In this mode a reaction also moves the shoulder and elbow.' : '') +
+              ' Needs the direction check. Works with following stopped too, to watch what it sees.';
+  if (u.swTxt.html() !== txt) u.swTxt.html(txt);
+  if (u.dbg) {
+    const r = POSE.raw, f = v => v.toFixed(2);
+    const hand = S => !S ? '' : S.wr ? `wrist ${f(r.head.y - S.wr.y)} above nose, ${f(S.wr.x)} across` : S.el ? `elbow ${f(S.sh.y - S.el.y)} above shoulder` : 'out of view';
+    const d = !poseWanted() ? '(turn on React to poses in mode 1, 2 or 3)' : !r.sw ? (r.why || '') :
+      `shoulders ${Math.round(r.sw)} px apart · left: ${hand(r.L)} · right: ${hand(r.R)} · face ${r.face ? 'seen' : 'hidden'} · ${Math.round(POSE.fps)} fps`;
+    if (u.dbg.html() !== d) u.dbg.html(d);
+  }
 }
 
 function demoBeatShort() {             // e.g. "2/9 Asleep", for the button
@@ -861,7 +1093,7 @@ function demoUi(now) {                 // the button and the Setup row, a few ti
   const u = DEMO.ui;
   if (!u.btn || now - (u.t || 0) < 0.25) return;
   u.t = now;
-  const p = DEMO.phase;
+  const p = DEMO.phase === 'react' || DEMO.phase === 'unreact' ? '' : DEMO.phase;   // a pose reaction isn't the demo
   const label = !p ? '✦ Play demo' : p === 'wait' ? '✦ Starting… (click to cancel)' : demoAsleep() ? '☀ Wake up'
               : p === 'play' ? `■ Stop demo  ·  ${demoBeatShort()}` : p === 'wake' ? '☀ Waking up…' : p === 'exit' ? 'Leaving the demo…' : '■ End pose check';
   if (u.btn.html() !== label) u.btn.html(label);
@@ -939,6 +1171,10 @@ function armControls() {
   el('span', 'muted', fbar, 'Your left / right as you face the arm. Nudge while it follows until it points at you.');
   showFace();
 
+  const pbar = optRow('Poses', [1, 2, 3]); rows.push(pbar);       // React to poses: a held body pose sends the arm into its own pose
+  POSE.ui.sw = btn('React to poses: off', pbar, () => { settings.poseReact = !settings.poseReact; saveSettings(); demoLog('React to poses ' + (settings.poseReact ? 'on' : 'off')); }, 'posesw');
+  POSE.ui.swTxt = el('span', 'muted', pbar, '');
+
   const gbar = optRow('Hand follow ×', [4]); rows.push(gbar);
   const gsel = createSelect(); gsel.parent(gbar);
   for (const g of IK_GAINS) gsel.option(`${g}: ${IK_BOX * g / 10} cm, base ${Math.min(IK_YAW * g, 60)}°`, g);
@@ -1010,6 +1246,16 @@ function armControls() {
   el('span', 'muted', dm, '  Pose check');
   for (const k of ['upright', 'bunny', 'fold', 'mantis']) btn(POSE_LABEL[k], dm, () => demoPose(k));
   DEMO.ui.row = el('span', '', dm, '');
+  const pr = el('div', 'opt', setup);
+  el('b', '', pr, 'Poses');
+  el('span', 'muted', pr, 'Arm pose');
+  for (const k of ['reachL', 'reachR', 'hide', 'angry', 'stretch']) btn(POSE_LABEL[k], pr, () => demoPose(k));
+  POSE.ui.dbg = el('span', 'muted', pr, '');
+  const pr2 = el('div', 'opt', setup);
+  el('b', '', pr2, '');
+  el('span', 'muted', pr2, 'Arm pose moves to one reaction pose and holds it, like Pose check (■ End pose check goes back). ' +
+                           'Keys 6–9 pretend you hold a pose for 8 s (the same key again ends it): 6 one hand up, 7 hands over face, 8 arms crossed, 9 both hands up (React to poses must be on).');
+
   const dm2 = el('div', 'opt', setup);
   el('b', '', dm2, '');
   el('span', 'muted', dm2, 'Pose check moves to one pose and holds it, while following. "■ End pose check" at the top goes back to following. ' +
@@ -1276,6 +1522,10 @@ function keyAct(k) {
   if (k === 'z') skew += 30;                                     // time jumps ahead for everything at once
   if (k === 'h') IK.size0 = 0;                                   // Moves 4: your hand's distance now = the middle
   if (k === '1' || k === '2') { SIGN.fake = k === '1' ? 'thumbs up' : 'middle finger'; SIGN.fakeUntil = now + 1.5; }
+  if ('6789'.includes(k) && k) {                               // pretend poses, 8 s each; the same key again ends it
+    const p = { 6: 'reach', 7: 'hide', 8: 'mantis', 9: 'stretch' }[k];
+    if (POSE.fake === p && now < POSE.fakeUntil) POSE.fakeUntil = 0; else { POSE.fake = p; POSE.fakeUntil = now + 8; }
+  }
   if (k === 'c' && reading && reading.fx >= 0) {
     const fx = M.mirror ? 1000 - reading.fx : reading.fx;
     A.cal = bearing(A, fx, reading.fy); settings.calibration = A.cal; saveSettings();
@@ -1311,6 +1561,7 @@ function drawAll(now) {
     if (led && !lit) { noStroke(); fill(60, 210, 60); textSize(16); textStyle(BOLD); text('following', p[0][0] - 35, Math.min(p[0][1] + 28, 484)); textStyle(NORMAL); }
     if (lit) { noStroke(); fill(...RED); textSize(20); textStyle(BOLD); text(lit, p[0][0] - 40, Math.min(p[0][1] + 30, 484)); textStyle(NORMAL); }
   }
+  drawBody(now);
   drawSide(670, 10, 500, 330);
   drawTop(670, 350, 500, 280, r);
   const sv = servoNumbers(A);
@@ -1326,11 +1577,31 @@ function drawAll(now) {
   if (SERVER) { fill(HEAD.on ? color(31, 111, 63) : SOFT); text(headStatus(now), 14, 590); fill(SOFT); }
   const ty = SERVER ? 612 : 590;
   text(S.ok ? 'T-Display: connected' + (M.mirror ? '     left/right flipped' : '') : 'T-Display: ' + (S.err || (SERVER ? 'not connected (optional): "Connect T-Display" in Setup and testing' : 'not connected: click "Connect T-Display" below')), 14, ty);
-  text(SERVER ? 'keys:  c calibrate   m flip   w wave   1 thumbs up   2 middle finger   h hand distance   space TORQUE OFF'
+  text(SERVER ? `keys:  c calibrate   m flip   w wave   1 thumbs up   2 middle finger   h hand distance${poseWanted() ? '   6–9 pretend poses' : ''}   space TORQUE OFF`
               : 'keys:  c calibrate   m flip   w wave   s sat 45 min   z skip 30 s   1 thumbs up   2 middle finger', 14, ty + 22);
 }
 
 const fmt = v => (v >= 0 ? '+' : '') + v.toFixed(0);
+
+function drawBody(now) {               // React to poses: your skeleton (upper body) and which pose it sees
+  if (!poseWanted()) return;
+  const b = POSE.running && now - POSE.bodyT < 1 && POSE.bodies.length ? POSE.bodies[0] : null;
+  const lit = POSE.active || (POSE.raw.pose && POSE.raw.pose === POSE.cand);
+  if (b && b.keypoints) {
+    const P = b.keypoints.map(q => [10 + constrain(q.x / video.width * 640, 0, 640), 10 + constrain(q.y / video.height * 480, 0, 480), q.confidence]);
+    stroke(POSE.active ? color(150, 70, 210) : lit ? color(190, 140, 235) : color(255, 255, 255, 190)); strokeWeight(POSE.active ? 5 : 3);
+    for (const [a, c] of POSE.links) if (a <= 12 && c <= 12 && P[a] && P[c] && P[a][2] >= POSE_CONF && P[c][2] >= POSE_CONF) line(P[a][0], P[a][1], P[c][0], P[c][1]);
+    noStroke(); fill(POSE.active ? color(150, 70, 210) : color(255));
+    for (let i = 0; i <= 12; i++) if (P[i] && P[i][2] >= POSE_CONF) circle(P[i][0], P[i][1], i === 0 ? 10 : 8);
+  }
+  const t = poseStatus(now);
+  if (t) {
+    textSize(16); textStyle(BOLD);
+    const w = textWidth(t) + 20;
+    noStroke(); fill(POSE.active ? color(150, 70, 210, 225) : color(20, 20, 20, 170)); rect(18, 452, Math.min(w, 624), 30, 8);
+    fill(255); text(t, 28, 473); textStyle(NORMAL);
+  }
+}
 
 function drawSide(x0, y0, w, h) {
   noStroke(); fill(...PANEL); rect(x0, y0, w, h, 10);

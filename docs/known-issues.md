@@ -26,6 +26,8 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 - [x] Mode 4 (follow my hand, IK) and mode 5 (drag the arm) run on the real arm; J4 direction fixed to −1.
 - [ ] On the real arm: the faster happy move, the angry move, Hand follow × above 1, and two hands in view.
 - [x] Head eyes and ears from the camera, over Bluetooth from the Follow page.
+- [ ] Pose reactions on the real arm and camera: first watch only (switch on, following stopped) to check each pose is recognised from your chair, then each reaction pose from Setup and testing → Poses, then live in mode 2, then mode 3. Tested so far with made-up skeletons and in headless Chrome with fake servos, a fake body tracker and a fake head.
+- [ ] Arms crossed sitting close: crossed wrists can fall below the bottom of the laptop camera's picture. Cross them high on your chest, or sit a little back.
 - [ ] The demo on the real arm: Pose check first (Bunny, Fold, Bunny, Mantis, Upright, one at a time), then the demo at ½×, then 1×. The full run is tested with Arm Doctor's fake servos and a fake head; on the real arm, beats 1–3 have run so far (Dec 7).
 - [ ] The 3D model's Fold (head bent down 60°) pushes the real head into the arm. The Follow page's Fold keeps the wrist at 0°; the model's Fold and its collision check should be updated to match.
 - [ ] Upload the head firmware with `EMOTE … still` before playing the demo with the head (older firmware answers "err unknown emote" and the emotes' faces don't play; the `FACE` lines still do).

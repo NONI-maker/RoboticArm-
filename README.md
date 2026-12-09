@@ -64,6 +64,7 @@ docs/
   wiring.md             bus, power, head lead, cable lengths
   software.md           Arm Doctor, desk_arm_bus.py, servo IDs, calibration, the control interface
   head.md               the 2.0in head, screen, XIAO, firmware plan
+  pose-reactions.md     the Follow page's pose reactions: the plan, and how it was built and tested
   design-notes.md       how the design works and why (joints, torque, fits, poses)
   known-issues.md       open problems and the to-do list
   images/               renders and build-step pictures

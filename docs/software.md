@@ -81,6 +81,8 @@ The controls under the video, top to bottom: Start following / Play demo / Stop 
 | Keys | c calibrate the camera, m mirror, w pretend wave, 1 / 2 pretend thumbs-up / middle finger, h (mode 4) your hand's distance now is the middle. |
 | Connect head (top row) | The head over Bluetooth: Chrome lists the heads it can see, pick BunnyHead. About 15 times a second the page sends the mood and where the eyes should look (see [head.md](head.md)), whether or not the arm is following. If the link drops while the page is open, it reconnects by itself every 2 s; after a reload, click again. |
 | Head (Setup and testing) | The head's status, Flip eyes left/right and up/down (saved in the browser), test buttons (Happy, Surprised, Sleepy, Centre) and an ear check (Ears 0 / 5 / 10 / 15). A test pauses the camera's lines for 6 s. |
+| React to poses (options of modes 1–3) | Turns pose reactions on or off (off at first, saved in the browser). See **Pose reactions** below. |
+| Poses (Setup and testing) | Arm pose: Reach (its right / its left), Hide, Mantis facing you, Stretch up. Each moves to one reaction pose and holds it, like Pose check. Also shows the numbers the recogniser sees, for tuning. |
 | Demo (Setup and testing) | Speed ½× or 1× (saved in the browser, ½× at first) and Pose check: Upright, Bunny, Fold or Mantis. A pose check needs following on, moves to the pose and holds it; ■ End pose check (top row) goes back to following. |
 | Connect T-Display (Setup and testing) | Optional eyes on a LilyGO T-Display-S3 running `follow/TrackEyes/` (Arduino, TFT_eSPI). |
 
@@ -108,6 +110,26 @@ The demo is Noam's showcase from the 3D model (`hardware/viewer/vb11.html`, Play
 - What the demo did and why it ended (a button, Torque OFF, or following stopping underneath it, e.g. the watchdog when the tab was hidden) shows as `[demo]` lines in Chrome's console (View → Developer → JavaScript Console), and in `DEMO.log`. If following stops, the status line says why.
 - After Bedtime it stays folded, torque on, until Wake up (through Bunny, back to following), Stop or Torque OFF. Arm Doctor's safety rules don't change: if the page closes, the watchdog unfolds it to upright after 10 s.
 
+**Pose reactions** (modes 1–3, "React to poses" on)
+
+(Design and test notes: [pose-reactions.md](pose-reactions.md).) Like key poses in animation: hold one of these body poses for 0.4 s and the arm goes all the way into its own pose, holds it while you hold yours, and comes back about 1 s after you drop it. Made for sitting at the desk.
+
+| Your pose | Recognised when | The arm | Face and ears |
+|---|---|---|---|
+| One hand up | one wrist above your nose (or, if the hand is above the picture, its elbow above your shoulder), the other hand low | turns toward the raised hand (at least 30°, following it), leans 10°, looks up 25° | curious, ears 18°, eyes up toward it |
+| Hands over face | both wrists (or both hands, from the hand tracker) within about half a shoulder-width of your nose | through Bunny into Fold (wrist 0°), stays hidden | sleepy, ears close. When your hands drop: surprised (peekaboo), out through Bunny, back |
+| Arms crossed (X) | both wrists below your shoulders and crossed past your middle, elbows wider than the wrists | mantis, facing you, with 5 small snaps every 4.5 s | angry, ears snap 18° ↔ 4° |
+| Both hands up | both wrists above your nose (or both elbows above your shoulders) | straight up, looking up 25° | happy, ears 20° |
+
+- **Seeing:** ml5 bodyPose (MoveNet Lightning) runs only while the switch is on in modes 1–3. Face and hand tracking keep running. If the page drops under 20 frames a second for 5 s, hand tracking pauses until the switch goes off.
+- **Recognising:** simple rules in shoulder-widths from the middle of your shoulders, so they work closer or farther. A pose starts after 0.4 s, ends 1 s after it's gone (or you leave the picture), and is easier to stay in than to get into. After a reaction there's a 1 s pause before the next. All limits are under "body poses" in the "things to tweak" block at the top of `sketch.js`.
+- **Moving:** the demo's engine at 1× (straight lines, at most 30°/s per joint; the mantis snaps use the fast allowance). Into and out of Fold only through Bunny. Back to the mode's own stance (upright in modes 1–2, Bunny in mode 3), then following takes over. From upright: reach about 2 s, mantis about 4 s, hide about 6 s; from Bunny (mode 3), hide about 2 s.
+- **Head:** while reacting, the head gets the reaction's own lines (`FACE`, `EARS`, `LOOK`, `EMOTE <name> still`) instead of the camera's.
+- **Watch only:** with following stopped, the switch still shows your skeleton and the pose it sees under the video, without moving the arm. Use it to check the limits on your camera.
+- **Not** in modes 4–5, during the demo or a pose check, or before the direction check (J2–J4). Hand signs still change the mood, but don't move the arm while a reaction has it.
+- **Pretend poses:** keys 6–9 (6 one hand up, 7 hands over face, 8 arms crossed, 9 both hands up) pretend you hold that pose for 8 s; the same key again ends it.
+- Each reaction (and why it ended) shows as `[demo]` lines in Chrome's console.
+
 **Safety in the follow worker** (`_follow` in `arm_doctor.py`)
 - 40% torque limit, speed 400, acceleration 20. Exception: while a happy or angry move plays, the base and wrist (J1, J4) run at speed 800, acceleration 50, and go back to 400 / 20 when it ends.
 - Every goal is clamped to the safe ranges. J1 stays within `J1_SAFE` = 1707–4038, measured by hand.
@@ -121,7 +143,7 @@ The demo is Noam's showcase from the 3D model (`hardware/viewer/vb11.html`, Play
 **Settings**
 - `J1_FRONT` = 3091 in `arm_doctor.py`: the base position that faces the person at the laptop on the build desk. `follow_settings.json` can override it (`j1_front`) and the J1 range (`j1_range`).
 - `follow_settings.json` → `sign`: which way each joint turns, set with the direction check and the Flip buttons. On the build arm: J1 −1, J2 −1, J3 +1, J4 −1.
-- Saved in the browser (localStorage): Where it faces, the mode, Hand follow ×, mode 4's starting pose, mirror, the camera calibration, the head's eye flips and the demo speed.
+- Saved in the browser (localStorage): Where it faces, the mode, Hand follow ×, mode 4's starting pose, mirror, the camera calibration, the head's eye flips, the demo speed and React to poses.
 
 ## Control interface (for new code)
 
