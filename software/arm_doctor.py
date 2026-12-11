@@ -754,6 +754,7 @@ pre{background:#f6f5f2;border-radius:10px;padding:12px;white-space:pre-wrap;font
 .bar{position:relative;height:18px;background:#f1efea;border-radius:6px;overflow:hidden}.bar .rng{position:absolute;top:0;bottom:0;background:#bfe3cc}.bar .now{position:absolute;top:-2px;bottom:-2px;width:3px;background:var(--ink)}.bar .sv{position:absolute;top:0;bottom:0;border-left:2px dashed var(--ok);border-right:2px dashed var(--ok)}
 input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:8px}
 .big{font-size:22px;font-weight:700}
+#hdRows .bar .mk{position:absolute;top:0;bottom:0;width:2px;background:var(--ok)}#hdRows .bar .mk.z{background:var(--accent)}#hdRows button{padding:4px 9px}
 @media(max-width:760px){main{grid-template-columns:1fr}nav{position:static}.chips{grid-template-columns:repeat(2,1fr)}}
 </style></head><body>
 <header>
@@ -775,6 +776,14 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
   <div class="row"><button class="pri" id="swStart">Start (torque off)</button><button id="swSave" disabled>Save safe range</button><button id="swCancel" disabled>Cancel</button><span id="swInfo" class="res"></span></div>
   <table><thead><tr><th>Joint</th><th style="width:45%">Travel seen (0 … 4095)</th><th>Now</th><th>Min</th><th>Max</th><th>Saved</th></tr></thead><tbody id="swRows"></tbody></table>
   <div id="swMsg"></div>
+</section>
+<section id="headRange">
+  <h2>Head safe range</h2>
+  <p class="lead">J5 (head roll) and the ears are small servos that can't report where they are, so you step them with the buttons instead of moving them by hand. Find both ends and the middle, then Save: the head keeps the range (even after power-off) and never goes past it. Close the Follow page first: the head takes one Bluetooth connection at a time.</p>
+  <div class="row"><button class="pri" id="hdConnect">Connect head (Bluetooth)</button><span id="hdStat" class="res">not connected</span></div>
+  <table><thead><tr><th>Joint</th><th style="width:34%">Servo (0 … 180°)</th><th>Now</th><th>Step</th><th>Set</th><th>Saved</th></tr></thead><tbody id="hdRows"></tbody></table>
+  <div class="row"><button class="pri" id="hdSave" disabled>Save head range</button><button id="hdTest" disabled>Test: end, straight, other end</button><button id="hdCancel" disabled>Cancel (back to saved)</button></div>
+  <div id="hdMsg"></div>
 </section>
 <section>
   <h2>Record a move</h2>
@@ -1133,6 +1142,116 @@ $("#filesRefresh").onclick=files;
 bload();bdraw();files();
 go(0);drawHand();drawMoves();load();ports();if(DEMO)conn("ok","DEMO · fake servos");
 try{setMode(localStorage.getItem("bunnymode")||"build")}catch(e){setMode("build")}
+
+// ================= HEAD SAFE RANGE (J5 roll + ears, over Bluetooth) =================
+// The head's servos give no feedback: you step them with SERVO commands, mark the ends, and RANGE saves them on the head.
+const HD={dev:null,rx:null,want:false,opening:false,busy:false,buf:"",saved:null,now:{roll:null,ears:null},set:{roll:{},ears:{}},wait:null};
+const HD_NUS="6e400001-b5a3-f393-e0a9-e50e24dcca9e",HD_RX="6e400002-b5a3-f393-e0a9-e50e24dcca9e",HD_TX="6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+const HD_J={roll:{name:"J5 head roll",marks:[["min","One end"],["zero","Straight"],["max","Other end"]]},ears:{name:"Ears",marks:[["zero","Closed"],["max","Widest"]]}};
+function hdStat(t){$("#hdStat").textContent=t}
+async function hdConnect(){
+  if(!navigator.bluetooth){msg("#hdMsg","bad","No Bluetooth in this browser. Open this page in Chrome.");return}
+  let dev;
+  try{dev=await navigator.bluetooth.requestDevice({filters:[{name:"BunnyHead"}],optionalServices:[HD_NUS]})}
+  catch(e){if(!/cancel/i.test(e.message))msg("#hdMsg","bad","Couldn't find the head: "+e.message);return}
+  HD.dev=dev;HD.want=true;
+  if(!dev._hd){dev._hd=true;dev.addEventListener("gattserverdisconnected",()=>{if(HD.dev!==dev)return;HD.rx=null;hdButtons();
+    if(HD.want){hdStat("link dropped, reconnecting…");setTimeout(()=>hdOpen(false),1000)}})}
+  await hdOpen(true);
+}
+async function hdOpen(first){               // Windows often drops the first try: up to 4 tries, then every 2 s while the page wants the head
+  const dev=HD.dev;if(!dev||HD.opening||HD.rx)return;HD.opening=true;
+  let err="";
+  for(let i=0;i<4&&HD.dev===dev;i++){
+    hdStat(i?`connecting… (try ${i+1})`:"connecting…");
+    try{
+      const srv=dev.gatt.connected?dev.gatt:await dev.gatt.connect();
+      await new Promise(r=>setTimeout(r,300));                                   // let Windows finish the link before asking for services
+      const svc=await srv.getPrimaryService(HD_NUS);
+      const rx=await svc.getCharacteristic(HD_RX),tx=await svc.getCharacteristic(HD_TX);
+      await tx.startNotifications();
+      if(!tx._hd){tx._hd=true;tx.addEventListener("characteristicvaluechanged",e=>hdHear(new TextDecoder().decode(e.target.value)))}
+      HD.rx=rx;HD.busy=false;HD.buf="";err="";break;
+    }catch(e){err=e.message;try{dev.gatt.disconnect()}catch(_){}await new Promise(r=>setTimeout(r,700))}
+  }
+  HD.opening=false;
+  if(HD.rx){hdStat("connected");msg("#hdMsg","","");if(first||!HD.saved)await hdRead();else drawHead()}
+  else{hdStat("not connected");
+    msg("#hdMsg","bad","Couldn't connect: "+err+"<br>Open Windows Settings → Bluetooth &amp; devices: if BunnyHead is listed, Remove it (Chrome connects without pairing). Close the Follow page and any phone app, then press Connect again.");
+    if(HD.want&&!first)setTimeout(()=>hdOpen(false),2000)}
+  hdButtons();
+}
+function hdHear(t){HD.buf+=t;let i;while((i=HD.buf.indexOf("\n"))>=0){const l=HD.buf.slice(0,i).trim();HD.buf=HD.buf.slice(i+1);if(!l)continue;
+  if(l.startsWith("range ")){const v=l.split(/\s+/);HD.saved={roll:{min:+v[2],zero:+v[3],max:+v[4]},ears:{zero:+v[6],max:+v[7]}}}
+  if(l.startsWith("err"))msg("#hdMsg","bad","The head said: "+l);
+  if(HD.wait&&l.startsWith(HD.wait.p)){const w=HD.wait;HD.wait=null;w.res(l)}}
+  if(HD.buf.length>300)HD.buf=""}
+async function hdSend(line,expect){
+  if(!HD.rx)return null;
+  while(HD.busy)await new Promise(r=>setTimeout(r,20));
+  HD.busy=true;
+  const got=expect?new Promise(res=>{HD.wait={p:expect,res};setTimeout(()=>{if(HD.wait&&HD.wait.res===res){HD.wait=null;res(null)}},1500)}):null;
+  try{const b=new TextEncoder().encode(line+"\n");for(let i=0;i<b.length;i+=20){const part=b.slice(i,i+20);if(HD.rx.writeValueWithoutResponse)await HD.rx.writeValueWithoutResponse(part);else await HD.rx.writeValue(part)}}
+  catch(e){msg("#hdMsg","bad","Send failed: "+e.message)}
+  finally{HD.busy=false}
+  return got?await got:null;
+}
+async function hdRead(){
+  const r=await hdSend("RANGE","range");
+  if(!r){msg("#hdMsg","warn","The head didn't answer RANGE. Its code is older than this page: upload the latest BunnyHead.ino from the repo once (firmware/head/BunnyHead), then connect again.");return}
+  HD.set={roll:{...HD.saved.roll},ears:{...HD.saved.ears}};
+  HD.now={roll:HD.saved.roll.zero,ears:HD.saved.ears.zero};
+  await hdSend("CENTER","ok");
+  drawHead();
+}
+async function hdStep(k,d){
+  if(HD.now[k]==null)return;
+  const v=Math.max(0,Math.min(180,HD.now[k]+d));
+  const r=await hdSend(`SERVO ${k.toUpperCase()} ${v}`,"ok servo");
+  if(r){HD.now[k]=v;drawHead()}
+}
+function hdMark(k,m){if(HD.now[k]==null)return;HD.set[k][m]=HD.now[k];drawHead()}
+function hdValid(){const r=HD.set.roll,e=HD.set.ears;
+  if(r.min==null||r.zero==null||r.max==null||e.zero==null||e.max==null)return "Set every mark first.";
+  if(!((r.min<r.zero&&r.zero<r.max)||(r.min>r.zero&&r.zero>r.max)))return "J5: Straight has to be between the two ends.";
+  if(Math.abs(e.max-e.zero)<2)return "Ears: Closed and Widest are the same angle.";
+  return ""}
+function drawHead(){
+  const pctA=v=>(100*v/180).toFixed(2)+"%";
+  $("#hdRows").innerHTML=Object.entries(HD_J).map(([k,J5])=>{
+    const s=HD.set[k]||{},sv=HD.saved&&HD.saved[k],now=HD.now[k];
+    const ends=k=="roll"?[s.min,s.max]:[s.zero,s.max];
+    const lo=Math.min(...ends.filter(v=>v!=null)),hi=Math.max(...ends.filter(v=>v!=null));
+    const rng=ends.every(v=>v!=null)?`<span class="rng" style="left:${pctA(lo)};width:${pctA(hi-lo)}"></span>`:"";
+    const mk=J5.marks.map(([m])=>s[m]!=null?`<span class="mk ${m=="zero"?"z":""}" style="left:${pctA(s[m])}"></span>`:"").join("");
+    const nw=now!=null?`<span class="now" style="left:${pctA(now)}"></span>`:"";
+    const savedTxt=!sv?"–":k=="roll"?`${sv.min}° · ${sv.zero}° · ${sv.max}°`:`${sv.zero}° → ${sv.max}°`;
+    const steps=[-10,-2,2,10].map(d=>`<button data-hs="${k}" data-d="${d}" ${HD.rx?"":"disabled"}>${d<0?"◀ "+(-d):d+" ▶"}</button>`).join(" ");
+    const marks=J5.marks.map(([m,label])=>`<button data-hm="${k}" data-m="${m}" ${HD.rx?"":"disabled"}>${label}${s[m]!=null?": "+s[m]+"°":""}</button>`).join(" ");
+    return `<tr><td>${J5.name}</td><td><div class="bar">${rng}${mk}${nw}</div></td><td>${now!=null?now+"°":"–"}</td><td style="white-space:nowrap">${steps}</td><td>${marks}</td><td>${savedTxt}</td></tr>`}).join("");
+  $$("[data-hs]").forEach(b=>b.onclick=()=>hdStep(b.dataset.hs,+b.dataset.d));
+  $$("[data-hm]").forEach(b=>b.onclick=()=>hdMark(b.dataset.hm,b.dataset.m));
+  hdButtons();
+}
+function hdButtons(){const on=!!HD.rx&&!!HD.saved;$("#hdSave").disabled=!on;$("#hdTest").disabled=!on;$("#hdCancel").disabled=!on;$("#hdConnect").textContent=HD.rx?"Reconnect head":"Connect head (Bluetooth)"}
+async function hdSave(){
+  const bad=hdValid();if(bad){msg("#hdMsg","warn",bad);return}
+  const r=HD.set.roll,e=HD.set.ears;
+  const a=await hdSend(`RANGE ROLL ${r.min} ${r.zero} ${r.max}`,"range"),b=await hdSend(`RANGE EARS ${e.zero} ${e.max}`,"range");
+  if(!a||!b){msg("#hdMsg","bad","The head didn't confirm. Check the connection and press Save again.");return}
+  HD.now={roll:HD.saved.roll.zero,ears:HD.saved.ears.zero};await hdSend("CENTER","ok");drawHead();
+  msg("#hdMsg","ok",`Saved on the head. J5 ${HD.saved.roll.min}° · ${HD.saved.roll.zero}° (straight) · ${HD.saved.roll.max}°, ears ${HD.saved.ears.zero}° (closed) → ${HD.saved.ears.max}°. The head is back straight with the ears closed.`);
+}
+async function hdTest(){
+  const r=HD.saved.roll,lim=[r.min-r.zero,r.max-r.zero].sort((x,y)=>x-y);   // ROLL is in degrees from straight (ROLL_DIR = +1 on the head)
+  msg("#hdMsg","info","Testing the saved range: one end, straight, the other end, then the ears.");
+  for(const [line,ms] of [[`ROLL ${lim[0]}`,1600],["ROLL 0",1400],[`ROLL ${lim[1]}`,1600],["ROLL 0",1400],[`EARS ${Math.abs(HD.saved.ears.max-HD.saved.ears.zero)}`,900],["EARS 0",900]]){
+    await hdSend(line,"ok");await new Promise(r=>setTimeout(r,ms))}
+  HD.now={roll:r.zero,ears:HD.saved.ears.zero};drawHead();msg("#hdMsg","ok","Test done. If it went past where it should, step it again and Save.");
+}
+async function hdCancel(){HD.set={roll:{...HD.saved.roll},ears:{...HD.saved.ears}};HD.now={roll:HD.saved.roll.zero,ears:HD.saved.ears.zero};await hdSend("CENTER","ok");drawHead();msg("#hdMsg","","")}
+$("#hdConnect").onclick=hdConnect;$("#hdSave").onclick=hdSave;$("#hdTest").onclick=hdTest;$("#hdCancel").onclick=hdCancel;
+drawHead();
 </script></body></html>"""
 
 

@@ -26,7 +26,7 @@ Opens http://127.0.0.1:8765 with three tabs:
 
 - **Build:** every assembly step with the laptop buttons for it (scan, set ID, centre, status). The Print step lists every file in `hardware/stl/` for download.
 - **Check:** servo health check (bus scan, readings, hand check, move check, report).
-- **Move:** measure the safe range, record and play back moves.
+- **Move:** measure the safe range, record and play back moves. **Head safe range**: J5 and the ears over Bluetooth (step to each end, Save; the head stores it). See [head.md](head.md).
 
 The 3D model button opens `hardware/viewer/vb11.html`. The app finds `hardware/` through the relative path `../hardware`, so keep the repo layout.
 

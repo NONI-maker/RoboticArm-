@@ -98,14 +98,24 @@ Incoming lines go through a queue to the main loop, so Bluetooth never runs a co
 | `FACE <name>` | idle happy hello curious sleepy surprised sad focus wink angry love |
 | `EMOTE <name>` | face + ears + roll together: hello happy curious surprised sad sleepy love |
 | `EMOTE <name> still` | the same, face and ears only: J5 stays where it is (the Follow page's demo uses this) |
-| `EARS <deg>` | ear spread, 0 (closed) .. `EAR_MAX` |
-| `ROLL <deg>` | head roll, −`ROLL_LIMIT` .. +`ROLL_LIMIT` (0 = straight) |
+| `EARS <deg>` | ear spread, 0 (closed) .. widest (from the saved range) |
+| `ROLL <deg>` | head roll inside the saved range (0 = straight) |
 | `LOOK <gx> <gy>` / `LOOK off` | where the eyes look / wander on their own |
 | `CENTER` | ears closed, roll straight, face idle |
-| `STATUS` | face, ears, roll, gaze, Bluetooth, camera mood, Wi-Fi |
+| `STATUS` | face, ears, roll, Bluetooth links, camera mood, Wi-Fi, and why it last started (`boot brownout` = the servos pulled its power down) |
 | `PING` | `pong face <name> ears <deg> mood <mood>` |
+| `SERVO ROLL\|EARS <deg>` | step one servo to a raw angle (0–180), ignoring the range: for finding its ends |
+| `RANGE` | `range roll <end> <straight> <end> ears <closed> <widest>` (servo degrees) |
+| `RANGE ROLL <end> <straight> <end>` / `RANGE EARS <closed> <widest>` / `RANGE RESET` | save the safe range on the head (kept through power-offs) |
 | `E <mood> <gx> <gy>` | the Follow page's line (above) |
 
-### Before the ears move on their own
+### Head safe range (J5 and the ears)
 
-On the real head, powered by the arm, press Ears 0, 5, 10 and 15 on the Follow page (Setup and testing, Head test) and watch. If 0 isn't closed, or it opens the wrong way, fix `EAR_ZERO` / `EAR_DIR` / `EAR_MAX` at the top of the file and upload again. Check that J5 sits straight at boot (`ROLL_ZERO` = 90) before mounting the head.
+Arm Doctor → Move → **Head safe range**, in Chrome, with the Follow page closed (one Bluetooth connection at a time):
+
+1. Connect head (Bluetooth), pick BunnyHead.
+2. J5: step it (◀ 10 / ◀ 2 / 2 ▶ / 10 ▶) to one end and press **One end**, to the other end and press **Other end**, to straight and press **Straight**. Stop before the head lead pulls or anything touches.
+3. Ears: step to closed and press **Closed**, to the widest safe spread and press **Widest**.
+4. **Save head range**. The head keeps it in its flash and never goes past it; **Test** runs end, straight, other end, then the ears.
+
+Until it's set, the head uses the defaults at the top of `BunnyHead.ino` (J5 30° · 90° · 150°, ears 90° → 115°).

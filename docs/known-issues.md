@@ -13,8 +13,8 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 
 - [x] Head chosen: the 2.0in screen head.
 - [x] Head firmware (`firmware/head/BunnyHead/`): screen, ear servo, roll servo; the camera drives it over Bluetooth from the Follow page. See [head.md](head.md).
-- [ ] Ear check on the real head: `EAR_ZERO`, `EAR_DIR`, `EAR_MAX` (Follow page, Setup and testing, Head test, Ears). Then the mood-driven ears on the arm.
-- [ ] J5 straight at boot (`ROLL_ZERO` = 90) before mounting the head.
+- [ ] Head safe range on the real head (Arm Doctor → Move → Head safe range): J5 ends and straight, ears closed and widest. Then the mood-driven ears on the arm.
+- [ ] Head restarts (`started by: power-on`) when a servo moves fast with only USB powering the head: test with the arm's 12 V on; consider slower step moves in Head safe range.
 - [ ] After a page reload, Chrome needs a click on Connect head again (it can't reconnect by itself unless its Web Bluetooth "new permissions backend" is on).
 - [ ] Decide the XIAO pin map and add it to [wiring.md](wiring.md).
 

@@ -25,11 +25,17 @@
     EMOTE <name>       face + ears + roll together: hello happy curious surprised sad sleepy love
     EMOTE <name> still the same, face and ears only: J5 roll stays put (the Follow page's demo uses this)
     EARS <deg>         ear spread, 0 (closed) .. EAR_MAX
-    ROLL <deg>         head roll, -ROLL_LIMIT .. +ROLL_LIMIT (0 = straight)
+    ROLL <deg>         head roll inside its safe range (0 = straight)
     LOOK <gx> <gy>     where the eyes look, -1..1 each (LOOK off = wander on its own)
     CENTER             ears closed, roll straight, face idle
     STATUS             prints the current state
     PING               answers "pong ..." (the Follow page uses it to show the head is there)
+    SERVO ROLL|EARS <servo deg>   step one servo to a raw angle (0..180), ignoring the safe range: for finding its ends
+    RANGE              prints the head's safe range: "range roll <min> <straight> <max> ears <closed> <widest>" (servo deg)
+    RANGE ROLL <min> <straight> <max>   saves J5's safe range on the head (servo deg; min and max on either side of straight)
+    RANGE EARS <closed> <widest>        saves the ears' range on the head (servo deg)
+    RANGE RESET        back to the defaults below
+    Arm Doctor's Move tab has buttons for SERVO and RANGE (Head safe range). Saved ranges stay on the head through power-offs.
     E <mood> <gx> <gy>|...   the Follow page's line: mood awake/happy/surprised/sleepy/asleep/angry + gaze
 
   Bluetooth (Nordic UART service, so phone apps like nRF Connect can talk to it too)
@@ -49,6 +55,8 @@
 #include <BLE2902.h>
 #endif
 #include <math.h>
+#include <Preferences.h>
+#include <esp_system.h>
 
 // ---------------- pins, by XIAO pad name (S3: GPIO 7 9 4 1 2 5 6 / C5: GPIO 8 10 7 1 0 23 24) ----------------
 #define TFT_SCLK  D8
@@ -63,13 +71,16 @@
 #define TFT_ROTATION 1        // 1 or 3: landscape. Use the other one if the face is upside down.
 #define TFT_INVERT   true     // IPS panels usually need this; set false if colours look like a photo negative.
 
-// ---------------- servo calibration: measure on the real head, then edit ----------------
-const float EAR_ZERO   = 90;   // servo angle (deg) with the ears/jaws closed
-const float EAR_DIR    = 1;    // +1 or -1: which way opens the ears
-const float EAR_MAX    = 25;   // widest spread (deg)
-const float ROLL_ZERO  = 90;   // servo angle (deg) with the head straight
-const float ROLL_DIR   = 1;    // +1 or -1
-const float ROLL_LIMIT = 60;   // max roll each way (deg); check the head lead doesn't pull
+// ---------------- servo calibration: defaults. Set the real ones from Arm Doctor (Move > Head safe range);
+//                  they're saved on the head (RANGE commands) and replace these at boot ----------------
+const float DEF_EAR_ZERO = 90;  // servo angle (deg) with the ears/jaws closed
+const float DEF_EAR_WIDE = 115; // servo angle at the widest spread (25 deg open)
+const float DEF_ROLL_MIN = 30, DEF_ROLL_ZERO = 90, DEF_ROLL_MAX = 150;   // servo angles: one end, straight, the other end
+const float ROLL_DIR   = 1;    // +1 or -1: which way positive roll turns
+float EAR_ZERO, EAR_DIR, EAR_MAX, ROLL_ZERO, ROLL_MIN, ROLL_MAX;          // in use (from the saved range)
+float rawEar = -1, rawRoll = -1;                                          // SERVO jog: a raw servo angle, or -1
+Preferences prefs;
+String fmt(const char *f, ...);
 const float EAR_SPEED  = 160;  // deg per second
 const float ROLL_SPEED = 90;
 
@@ -261,8 +272,36 @@ void servoAngle(int pin, float deg) {
   ledcWrite(pin, (uint32_t)(us / 20000.0f * ((1 << SERVO_BITS) - 1)));
 }
 void writeServos() {
-  servoAngle(EAR_PIN, EAR_ZERO + EAR_DIR * earNow);
-  servoAngle(ROLL_PIN, ROLL_ZERO + ROLL_DIR * rollNow);
+  servoAngle(EAR_PIN, rawEar >= 0 ? rawEar : EAR_ZERO + EAR_DIR * earNow);
+  servoAngle(ROLL_PIN, rawRoll >= 0 ? rawRoll : ROLL_ZERO + ROLL_DIR * rollNow);
+}
+// leave SERVO jog: carry on smoothly from where the servo is
+void endJog() {
+  if (rawEar >= 0) { earNow = earGoal = clampf(EAR_DIR * (rawEar - EAR_ZERO), 0, EAR_MAX); rawEar = -1; }
+  if (rawRoll >= 0) { rollNow = rollGoal = clampf(ROLL_DIR * (rawRoll - ROLL_ZERO), ROLL_MIN, ROLL_MAX); rawRoll = -1; }
+}
+// the saved safe range, as servo angles: roll min / straight / max, ears closed / widest
+void setRange(float rMin, float rZero, float rMax, float eZero, float eWide) {
+  ROLL_ZERO = rZero;
+  float a = ROLL_DIR * (rMin - rZero), b = ROLL_DIR * (rMax - rZero);
+  ROLL_MIN = fminf(a, b); ROLL_MAX = fmaxf(a, b);
+  EAR_ZERO = eZero; EAR_DIR = eWide >= eZero ? 1 : -1; EAR_MAX = fabsf(eWide - eZero);
+}
+void loadRange() {
+  prefs.begin("bunnyhead", true);
+  setRange(prefs.getFloat("rmin", DEF_ROLL_MIN), prefs.getFloat("rzero", DEF_ROLL_ZERO), prefs.getFloat("rmax", DEF_ROLL_MAX),
+           prefs.getFloat("ezero", DEF_EAR_ZERO), prefs.getFloat("ewide", DEF_EAR_WIDE));
+  prefs.end();
+}
+void saveRange(float rMin, float rZero, float rMax, float eZero, float eWide) {
+  prefs.begin("bunnyhead", false);
+  prefs.putFloat("rmin", rMin); prefs.putFloat("rzero", rZero); prefs.putFloat("rmax", rMax); prefs.putFloat("ezero", eZero); prefs.putFloat("ewide", eWide);
+  prefs.end();
+  setRange(rMin, rZero, rMax, eZero, eWide);
+}
+String rangeText() {
+  return fmt("range roll %.0f %.0f %.0f ears %.0f %.0f", ROLL_ZERO + ROLL_DIR * (ROLL_DIR > 0 ? ROLL_MIN : ROLL_MAX), ROLL_ZERO,
+             ROLL_ZERO + ROLL_DIR * (ROLL_DIR > 0 ? ROLL_MAX : ROLL_MIN), EAR_ZERO, EAR_ZERO + EAR_DIR * EAR_MAX);
 }
 void stepServos(float dt) {
   float de = clampf(earGoal - earNow, -earSpeed * dt, earSpeed * dt), dr = clampf(rollGoal - rollNow, -ROLL_SPEED * dt, ROLL_SPEED * dt);
@@ -288,7 +327,7 @@ void runEmote(unsigned long now) {
   float e = fminf(1, fminf((float)el / E.rin, (float)(E.dur - el) / 500.0f)); e = e * e * (3 - 2 * e);
   float ear, roll; emoteTargets(emote, el / 1000.0f, ear, roll);
   earGoal = clampf(emBaseEar + (ear - emBaseEar) * e, 0, EAR_MAX);
-  rollGoal = emRoll ? clampf(emBaseRoll + roll * e, -ROLL_LIMIT, ROLL_LIMIT) : emBaseRoll;
+  rollGoal = emRoll ? clampf(emBaseRoll + roll * e, ROLL_MIN, ROLL_MAX) : emBaseRoll;
 }
 void startEmote(int i, bool roll) {
   if (emote < 0) { emBaseEar = earGoal; emBaseRoll = rollGoal; }
@@ -332,9 +371,10 @@ class RxCallbacks : public BLECharacteristicCallbacks {
     }
   }
 };
+volatile int bleConns = 0;              // Windows can hold its own link to the head (after pairing it in Settings): stay open to Chrome too
 class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer *s) { bleOn = true; }
-  void onDisconnect(BLEServer *s) { bleOn = false; BLEDevice::startAdvertising(); }   // ready for the page to come back
+  void onConnect(BLEServer *s) { bleConns++; bleOn = true; BLEDevice::startAdvertising(); }               // keep advertising: room for a second central
+  void onDisconnect(BLEServer *s) { if (bleConns > 0) bleConns--; bleOn = bleConns > 0; BLEDevice::startAdvertising(); }   // ready for the page to come back
 };
 void bleStart() {
   bleLines = xQueueCreate(16, sizeof(BleLine));
@@ -362,6 +402,15 @@ void reply(const String &s) {
   for (unsigned i = 0; i < t.length(); i += 20) {           // 20 bytes fits any connection
     String part = t.substring(i, i + 20);
     bleTx->setValue((uint8_t *)part.c_str(), part.length()); bleTx->notify();
+    delay(3);                                                // don't flood the Bluetooth stack
+  }
+}
+// why the head last started: "brownout" means the servos pulled its power down
+const char *resetName() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power-on"; case ESP_RST_SW: return "software"; case ESP_RST_PANIC: return "crash";
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "watchdog"; case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_USB: return "usb"; case ESP_RST_EXT: return "reset-pin"; default: return "other";
   }
 }
 String fmt(const char *f, ...) { char b[128]; va_list a; va_start(a, f); vsnprintf(b, sizeof(b), f, a); va_end(a); return String(b); }
@@ -374,6 +423,7 @@ void handle(String line) {
   int sp = line.indexOf(' '); String cmd = sp < 0 ? line : line.substring(0, sp), arg = sp < 0 ? "" : line.substring(sp + 1);
   cmd.toUpperCase(); arg.trim();
   if (cmd == "FACE" || cmd == "EMOTE" || cmd == "EARS" || cmd == "ROLL" || cmd == "LOOK" || cmd == "CENTER") { camLink = false; camMood = ""; }   // you're in charge until the camera's next line
+  if (cmd == "EMOTE" || cmd == "EARS" || cmd == "ROLL" || cmd == "CENTER" || cmd == "E") endJog();   // a normal move ends a SERVO jog
   if (cmd == "FACE") { int f = findFace(arg); if (f < 0) { reply("err unknown face"); return; }
     emote = -1; face = baseFace = (Face)f; reply("ok face " + arg); }
   else if (cmd == "EMOTE") {                                         // EMOTE <name> [still]: still = face and ears only, J5 stays put
@@ -382,13 +432,34 @@ void handle(String line) {
     int i = findEmote(arg.c_str()); if (i < 0) { reply("err unknown emote"); return; }
     startEmote(i, !still); reply("ok emote " + arg + (still ? " still" : "")); }
   else if (cmd == "EARS") { emote = -1; earSpeed = EAR_SPEED; earGoal = clampf(arg.toFloat(), 0, EAR_MAX); reply(fmt("ok ears %.1f", earGoal)); }
-  else if (cmd == "ROLL") { emote = -1; rollGoal = clampf(arg.toFloat(), -ROLL_LIMIT, ROLL_LIMIT); reply(fmt("ok roll %.1f", rollGoal)); }
+  else if (cmd == "ROLL") { emote = -1; rollGoal = clampf(arg.toFloat(), ROLL_MIN, ROLL_MAX); reply(fmt("ok roll %.1f", rollGoal)); }
+  else if (cmd == "SERVO") {                                         // SERVO ROLL|EARS <servo deg>: raw jog for finding the ends
+    char w[8] = ""; float d = -1; sscanf(arg.c_str(), "%7s %f", w, &d); String which(w); which.toUpperCase();
+    if (d < 0 || d > 180 || (which != "ROLL" && which != "EARS")) { reply("err SERVO ROLL|EARS 0..180"); return; }
+    emote = -1; camLink = false;
+    if (which == "ROLL") rawRoll = d; else rawEar = d;
+    writeServos(); reply(fmt("ok servo %s %.0f", which == "ROLL" ? "roll" : "ears", d)); }
+  else if (cmd == "RANGE") {                                         // RANGE | RANGE ROLL min straight max | RANGE EARS closed widest | RANGE RESET
+    char w[8] = ""; float a = -1, b = -1, c = -1; int n = sscanf(arg.c_str(), "%7s %f %f %f", w, &a, &b, &c); String which(w); which.toUpperCase();
+    float rMin = ROLL_ZERO + ROLL_DIR * (ROLL_DIR > 0 ? ROLL_MIN : ROLL_MAX), rMax = ROLL_ZERO + ROLL_DIR * (ROLL_DIR > 0 ? ROLL_MAX : ROLL_MIN);
+    float eWide = EAR_ZERO + EAR_DIR * EAR_MAX;
+    auto ok = [](float v) { return v >= 0 && v <= 180; };
+    if (which == "ROLL") {
+      if (n < 4 || !ok(a) || !ok(b) || !ok(c) || !((a < b && b < c) || (a > b && b > c))) { reply("err RANGE ROLL min straight max (servo deg, straight between the two ends)"); return; }
+      saveRange(a, b, c, EAR_ZERO, eWide);
+    } else if (which == "EARS") {
+      if (n < 3 || !ok(a) || !ok(b) || fabsf(b - a) < 2) { reply("err RANGE EARS closed widest (servo deg)"); return; }
+      saveRange(rMin, ROLL_ZERO, rMax, a, b);
+    } else if (which == "RESET") saveRange(DEF_ROLL_MIN, DEF_ROLL_ZERO, DEF_ROLL_MAX, DEF_EAR_ZERO, DEF_EAR_WIDE);
+    else if (n > 0) { reply("err RANGE | RANGE ROLL min straight max | RANGE EARS closed widest | RANGE RESET"); return; }
+    if (n > 0) { endJog(); earGoal = clampf(earGoal, 0, EAR_MAX); rollGoal = clampf(rollGoal, ROLL_MIN, ROLL_MAX); }
+    reply(rangeText()); }
   else if (cmd == "LOOK") { if (arg.equalsIgnoreCase("off")) { lookFixed = false; reply("ok look off"); return; }
     float gx, gy; if (sscanf(arg.c_str(), "%f %f", &gx, &gy) == 2) { lookTX = clampf(gx, -1, 1); lookTY = clampf(gy, -1, 1); lookFixed = true; reply("ok look"); }
     else reply("err LOOK gx gy"); }
   else if (cmd == "CENTER") { emote = -1; earSpeed = EAR_SPEED; earGoal = 0; rollGoal = 0; face = baseFace = F_IDLE; reply("ok center"); }
-  else if (cmd == "STATUS") reply(fmt("face %s ears %.1f roll %.1f look %.2f %.2f bluetooth %s camera %s wifi %s", FACE_NAMES[face], earNow, rollNow, lookX, lookY,
-                                      bleOn ? "on" : "waiting", camLink ? camMood.c_str() : "off", wifiOn ? WiFi.localIP().toString().c_str() : "off"));
+  else if (cmd == "STATUS") reply(fmt("face %s ears %.1f roll %.1f bluetooth %d camera %s wifi %s boot %s", FACE_NAMES[face], earNow, rollNow,
+                                      (int)bleConns, camLink ? camMood.c_str() : "off", wifiOn ? WiFi.localIP().toString().c_str() : "off", resetName()));
   else if (cmd == "PING") reply(fmt("pong face %s ears %.1f mood %s", FACE_NAMES[face], earNow, camLink ? camMood.c_str() : "-"));
   else if (cmd == "E") {   // Follow page: E <mood> <gx> <gy>
     char m[16] = ""; float gx = 0, gy = 0; sscanf(arg.c_str(), "%15s %f %f", m, &gx, &gy);
@@ -400,7 +471,7 @@ void handle(String line) {
     lookTX = clampf(gx, -1, 1); lookTY = clampf(gy, -1, 1); lookFixed = true;
     lastE = millis(); camLink = true;
   }
-  else if (cmd == "HELP") reply("FACE name | EMOTE name [still] | EARS deg | ROLL deg | LOOK gx gy | LOOK off | CENTER | STATUS | PING");
+  else if (cmd == "HELP") reply("FACE name | EMOTE name [still] | EARS deg | ROLL deg | LOOK gx gy | LOOK off | CENTER | STATUS | PING | SERVO ROLL|EARS deg | RANGE ...");
   else reply("err unknown command (HELP)");
 }
 
@@ -428,6 +499,7 @@ void bootText(const char *a, const char *b) {
 // =====================================================================================
 void setup() {
   Serial.begin(115200);
+  loadRange();                                              // the safe range saved on the head (or the defaults)
   ledcAttach(EAR_PIN, SERVO_HZ, SERVO_BITS); ledcAttach(ROLL_PIN, SERVO_HZ, SERVO_BITS);
   writeServos();                                            // ears closed, head straight
 
@@ -447,7 +519,7 @@ void setup() {
   bootText("Bluetooth: BunnyHead", "waiting for the Follow page");
   delay(2000);
   randomSeed(esp_random());
-  Serial.println("BunnyHead ready (USB and Bluetooth \"BunnyHead\"). HELP for commands.");
+  Serial.printf("BunnyHead ready (USB and Bluetooth \"BunnyHead\"), started by: %s. HELP for commands.\n", resetName());
 }
 
 void loop() {
@@ -461,4 +533,5 @@ void loop() {
   lookX += (lookTX - lookX) * 0.2f; lookY += (lookTY - lookY) * 0.2f;
   buildFace(now);
   drawFace();
+  delay(1);                                                   // a breath for the Bluetooth stack (the C5 has one core)
 }

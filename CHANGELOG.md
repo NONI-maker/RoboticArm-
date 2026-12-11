@@ -2,6 +2,12 @@
 
 Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 
+## Head safe range (December 2026)
+
+- Arm Doctor → Move → **Head safe range**: J5 (head roll) and the ears over Bluetooth. Step each servo to its ends and straight / closed, Save; the head keeps the range in flash.
+- Bluetooth steadier: the head keeps advertising while connected (Windows can hold its own link after pairing, Chrome still gets in), short pauses between notifications and in the main loop (the C5 has one core). Arm Doctor retries the first connect and reconnects by itself if the link drops. `STATUS` and the boot line say why the head last started (`brownout` = power dip from the servos).
+- `BunnyHead.ino`: `SERVO ROLL|EARS <deg>` (raw step for finding the ends), `RANGE` (read / save / reset). `ROLL_LIMIT`, `EAR_ZERO`, `EAR_DIR`, `EAR_MAX` are now the saved range; the old values are the defaults.
+
 ## Camera control (branch `cameracontrol`, December 2026)
 
 - Follow page in Arm Doctor (`software/follow/`, http://127.0.0.1:8765/follow/): the laptop webcam finds your face and hands (p5.js + ml5.js), and the base turns to follow you.
