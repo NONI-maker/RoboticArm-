@@ -10,7 +10,9 @@ Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 - A step in Head safe range holds the Follow page's camera lines for 8 s, so the two pages don't fight over the ears.
 - The Follow page opened on its own (without Arm Doctor) still connects the head with Web Bluetooth, as before.
 - `ARM_DOCTOR.bat` / `.command` install `bleak` once if the `.venv` doesn't have it. No change to the head firmware.
-- One Bluetooth button: **🔵 Connect head** in Arm Doctor's top bar shows the head's link and connects it again with one press. The Move tab and the Follow tab have no head connect button of their own, only its status.
+- Arm Doctor opens in its own window (pywebview) instead of a Chrome tab. It's the only program holding the servo port and the head's link: closing the window, Ctrl+C or closing the console lets go of both, and starting Arm Doctor again closes an older copy that's still running first.
+- **Connections** menu at the right end of the top bar: scan for heads, pick one, connect, disconnect, clear reasons when it can't connect (not found, held by something else, Bluetooth off), Release everything and Quit. The picked head is remembered in `head_settings.json`. The Move and Follow tabs show the head's status only.
+- **Head code** tab: uploads `BunnyHead.ino` to the head over its USB-C cable with the Arduino IDE 2 tools (`arduino-cli`), with the log on the page. The Arm port menu marks which port is the servo adapter and which is the head's USB.
 - The Follow page is now Arm Doctor's **Follow** tab (next to Build, Check and Move), so everything is on one page. It loads the first time you open the tab and keeps running when you switch tabs; ■ Torque OFF in the top bar stops it, and space does too while the tab shows. `/follow/` still opens on its own.
 
 ## Head safe range (December 2026)

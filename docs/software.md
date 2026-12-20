@@ -22,14 +22,17 @@ software\ARM_DOCTOR.bat            :: real arm
 python software\arm_doctor.py --demo  :: fake servos, to try the app without the arm
 ```
 
-Opens http://127.0.0.1:8765 with four tabs:
+Arm Doctor opens in **its own window** (pywebview; `ARM_DOCTOR.bat` installs it). It's the only program that holds the arm's servo port and the head's Bluetooth link, and closing the window lets go of both. Starting it again first closes an older copy that's still running, so nothing stays held and you never need to restart the laptop. Add `--browser` to use a Chrome tab at http://127.0.0.1:8765 instead.
+
+Five tabs:
 
 - **Build:** every assembly step with the laptop buttons for it (scan, set ID, centre, status). The Print step lists every file in `hardware/stl/` for download.
 - **Check:** servo health check (bus scan, readings, hand check, move check, report).
 - **Move:** measure the safe range, record and play back moves. **Head safe range**: J5 and the ears (step to each end, Save; the head stores it). See [head.md](head.md).
 - **Follow:** the camera page (below), inside Arm Doctor.
+- **Head code:** uploads `firmware/head/BunnyHead/BunnyHead.ino` to the head over its own USB-C cable, with the Arduino tools that come with Arduino IDE 2 (`arduino-cli`). Pick the head's USB port (marked "looks like the head") and the board, press Upload, and the log shows the compile and upload. The arm's servo adapter can't be picked here.
 
-**The head:** Arm Doctor holds the head's Bluetooth link (`head_link.py`). It connects to BunnyHead by itself when it starts and reconnects when the link drops; the **🔵 head** button in the top bar shows it, and one press connects it again. It's the only connect button for the head. No page connects the head. Needs the `bleak` package, which `ARM_DOCTOR.bat` installs the first time.
+**Connections** (right end of the top bar): the head's Bluetooth link and the arm's port in one menu. Scan for heads, pick one, Connect or Disconnect, and see why it isn't connected if it isn't. Arm Doctor remembers the head you picked (`head_settings.json`) and reconnects by itself when the link drops. **Release everything** stops follow, recording and playback (the servo port is free) and disconnects the head; **Quit** does the same and closes Arm Doctor. The arm's port stays on the left as **Arm port**. Needs the `bleak` package, which `ARM_DOCTOR.bat` installs the first time.
 
 The 3D model button opens `hardware/viewer/vb11.html`. The app finds `hardware/` through the relative path `../hardware`, so keep the repo layout.
 
@@ -82,7 +85,7 @@ The controls under the video, top to bottom: Start following / Play demo / Stop 
 | Direction check (Setup and testing) | Per joint: moves to 2048, then 2200 (about 13°); you click which way it went. |
 | Hand signs | Modes 1–4, any hand. Thumbs-up: happy move, about 1.2 s (base wiggles ±10° twice while the head nods). Middle finger: angry move (head back 20° and a short shake for 1.2 s, then turned 25° away, head down, while the mood lasts). |
 | Keys | c calibrate the camera, m mirror, w pretend wave, 1 / 2 pretend thumbs-up / middle finger, h (mode 4) your hand's distance now is the middle. |
-| Head (top row) | Arm Doctor holds the head's link, so this row only shows whether it's connected. The one connect button is **🔵 Connect head** in Arm Doctor's top bar. About 15 times a second the page sends the mood and where the eyes should look (see [head.md](head.md)) to Arm Doctor, which passes them on, whether or not the arm is following. Opened without Arm Doctor, the page connects the head with Web Bluetooth instead (Chrome lists the heads it can see, pick BunnyHead). |
+| Head (top row) | Arm Doctor holds the head's link, so this row only shows whether it's connected. Connect or disconnect it in **Connections** at the right end of Arm Doctor's top bar. About 15 times a second the page sends the mood and where the eyes should look (see [head.md](head.md)) to Arm Doctor, which passes them on, whether or not the arm is following. Opened without Arm Doctor, the page connects the head with Web Bluetooth instead (Chrome lists the heads it can see, pick BunnyHead). |
 | Head (Setup and testing) | The head's status, Flip eyes left/right and up/down (saved in the browser), test buttons (Happy, Surprised, Sleepy, Centre) and an ear check (Ears 0 / 5 / 10 / 15). A test pauses the camera's lines for 6 s. |
 | React to poses (options of modes 1–3) | Turns pose reactions on or off (off at first, saved in the browser). See **Pose reactions** below. |
 | Poses (Setup and testing) | Arm pose: Reach (its right / its left), Hide, Mantis facing you, Stretch up. Each moves to one reaction pose and holds it, like Pose check. Also shows the numbers the recogniser sees, for tuning. |

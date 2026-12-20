@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Arm Doctor: a checklist app for the Bunny Arm servo bus.
 
-Run:   .\\.venv\\Scripts\\python.exe arm_doctor.py          (opens http://127.0.0.1:8765 in your browser)
-Demo:  .\\.venv\\Scripts\\python.exe arm_doctor.py --demo   (fake servos, to try the app without the arm)
+Run:   .\\.venv\\Scripts\\python.exe arm_doctor.py            (opens Arm Doctor in its own window)
+Demo:  .\\.venv\\Scripts\\python.exe arm_doctor.py --demo     (fake servos and a fake head, to try the app without the arm)
+       add --browser to use a Chrome tab instead of the window (needs no pywebview)
+
+Arm Doctor is the only program that holds the arm's servo port and the head's Bluetooth link. Closing its window
+lets go of both. Starting it again closes an older copy that is still running first, so nothing stays held.
 
 Only one program can use the COM port at a time: close Codex runs, the Arduino IDE and the Feetech tool first.
 Moves are limited to 1900 / 2048 / 2200 at a 40% torque limit.
@@ -107,12 +111,16 @@ def open_bus(port, baud=BAUD):
 # ---------------------------------------------------------------- actions
 def act_ports(_):
     if DEMO:
-        return {"ports": [{"device": "COM3", "desc": "USB-SERIAL CH343 (COM3) [demo]", "adapter": True}]}
+        return {"ports": [{"device": "COM3", "desc": "USB-SERIAL CH343 (COM3) [demo]", "adapter": True, "kind": "arm", "vid": "1A86"},
+                          {"device": "COM9", "desc": "USB Serial Device (COM9) [demo head]", "adapter": False, "kind": "head", "vid": "303A"}]}
     out = []
     for p in list_ports.comports():
         d = f"{p.description or ''} {p.hwid or ''}"
-        out.append({"device": p.device, "desc": p.description or p.device,
-                    "adapter": any(k in d.upper() for k in ("CH343", "CH340", "CH341", "1A86"))})
+        adapter = any(k in d.upper() for k in ("CH343", "CH340", "CH341", "1A86"))
+        vid = getattr(p, "vid", None)
+        kind = "arm" if adapter else "head" if vid == 0x303A else "other"     # 303A = Espressif: the head's own USB (XIAO ESP32)
+        out.append({"device": p.device, "desc": p.description or p.device, "adapter": adapter, "kind": kind,
+                    "vid": f"{vid:04X}" if isinstance(vid, int) else ""})
     return {"ports": out}
 
 
@@ -639,6 +647,144 @@ def act_head_reconnect(q):
     return head_link.get(DEMO).reconnect()
 
 
+def act_head_scan(q):
+    return head_link.get(DEMO).scan(min(10.0, max(2.0, float(q.get("seconds", 5)))))
+
+
+def act_head_connect(q):
+    a = q.get("address")
+    return head_link.get(DEMO).connect(str(a) if a else None, q.get("name"))
+
+
+def act_head_disconnect(q):
+    return head_link.get(DEMO).disconnect()
+
+
+def act_release_all(q):
+    """Let go of everything: follow / record / playback stop (the servo port is free), the head is disconnected."""
+    stop_worker()
+    return {"ok": True, **head_link.get(DEMO).disconnect()}
+
+
+def act_hello(q):
+    return {"app": "arm-doctor", "pid": os.getpid(), "demo": DEMO}
+
+
+_CLEANED = threading.Event()
+
+
+def cleanup():
+    """Arm Doctor is closing: stop any job on the servo port and drop the head's link, so nothing stays held."""
+    if _CLEANED.is_set(): return
+    _CLEANED.set()
+    try: stop_worker()
+    except Exception: pass
+    try:
+        if head_link.HEAD is not None: head_link.HEAD.close()
+    except Exception: pass
+
+
+def shutdown():
+    cleanup()
+    os._exit(0)
+
+
+def act_quit(q):
+    threading.Timer(0.3, shutdown).start()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- the head's code, over its own USB cable (not Bluetooth)
+SKETCH = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "firmware", "head", "BunnyHead"))
+FW_BOARDS = {"XIAO_ESP32C5": "esp32:esp32:XIAO_ESP32C5", "XIAO_ESP32S3": "esp32:esp32:XIAO_ESP32S3"}
+FW = {"thread": None, "log": [], "ok": None, "board": "", "port": ""}
+
+
+def find_arduino_cli():
+    """arduino-cli on the PATH, or the copy inside Arduino IDE 2 (the IDE installs it with itself)."""
+    import shutil
+    c = shutil.which("arduino-cli")
+    if c: return c
+    rel = os.path.join("resources", "app", "lib", "backend", "resources", "arduino-cli")
+    roots = [os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Arduino IDE"),
+             os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Arduino IDE"),
+             "/Applications/Arduino IDE.app/Contents"]
+    for r in roots:
+        for f in (os.path.join(r, rel + ".exe"), os.path.join(r, rel), os.path.join(r, "Resources", "app", "lib", "backend", "resources", "arduino-cli")):
+            if os.path.isfile(f): return f
+    return ""
+
+
+def _fw_fqbn(cli, board):
+    """The board plus the settings head.md asks for (USB CDC On Boot: Enabled; PSRAM on), as this Arduino install names them."""
+    import subprocess
+    base = FW_BOARDS[board]
+    try:
+        r = subprocess.run([cli, "board", "details", "-b", base, "--format", "json"], capture_output=True, text=True, timeout=60)
+        det = json.loads(r.stdout or "{}")
+    except Exception:
+        return base
+    picks = []
+    for o in det.get("config_options", []):
+        oid, vals = o.get("option", ""), o.get("values", [])
+        lab = lambda v: (v.get("value_label", "") + " " + v.get("value", "")).lower()
+        want = None
+        if oid.lower() == "cdconboot": want = next((v for v in vals if "enabled" in lab(v) or "cdc" == v.get("value", "").lower()), None)
+        if oid.lower() == "psram": want = next((v for v in vals if ("opi" in lab(v)) if board == "XIAO_ESP32S3"), None) or \
+                                          next((v for v in vals if "enabled" in lab(v) or "opi" in lab(v)), None)
+        if want: picks.append(f"{oid}={want['value']}")
+    return base + (":" + ",".join(picks) if picks else "")
+
+
+def _fw_run(cli, board, port):
+    import subprocess
+    log = FW["log"]
+    try:
+        fqbn = _fw_fqbn(cli, board)
+        log.append(f"Board: {fqbn}")
+        log.append(f"Sketch: {SKETCH}")
+        log.append(f"Port: {port}   (compiling takes a minute or two the first time)")
+        flags = {"creationflags": 0x08000000} if os.name == "nt" else {}          # no extra console window on Windows
+        pr = subprocess.Popen([cli, "compile", "--upload", "-p", port, "--fqbn", fqbn, SKETCH],
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **flags)
+        for line in pr.stdout:
+            log.append(line.rstrip())
+            if len(log) > 600: del log[:200]
+        FW["ok"] = pr.wait() == 0
+        log.append("Done: the head restarts with the new code." if FW["ok"] else
+                   "It didn't upload. The lines above say why. Common fixes: a missing library (install Adafruit ST7735 and ST7789 "
+                   "and Adafruit GFX in the Arduino IDE), the wrong port, or hold BOOT on the head while you plug it in, then try again.")
+    except Exception as e:
+        FW["ok"] = False; log.append("Couldn't run the Arduino tools: " + str(e))
+
+
+def act_fw_info(q):
+    ports = act_ports({})["ports"]
+    return {"cli": find_arduino_cli(), "sketch": os.path.isfile(os.path.join(SKETCH, "BunnyHead.ino")), "sketch_path": SKETCH,
+            "ports": ports, "running": bool(FW["thread"] and FW["thread"].is_alive())}
+
+
+def act_fw_upload(q):
+    if FW["thread"] and FW["thread"].is_alive(): raise BusError("An upload is already running.")
+    board, port = q.get("board"), q.get("port")
+    if board not in FW_BOARDS: raise BusError("Pick the head's board.")
+    ports = {p["device"]: p for p in act_ports({})["ports"]}
+    if port not in ports: raise BusError("Pick the head's USB port (plug the head's USB-C into this laptop first).")
+    if ports[port]["kind"] == "arm": raise BusError(f"{port} is the arm's servo adapter, not the head. Pick the head's own USB port.")
+    if busy() and W.get("mode") and port == W.get("port"): raise BusError(f"{port} is in use by {W['mode']}. Press Stop first.")
+    if DEMO: raise BusError("Demo mode: no head to upload to.")
+    cli = find_arduino_cli()
+    if not cli: raise BusError("Arduino tools not found. Install Arduino IDE 2 (it includes them), or upload BunnyHead.ino from the Arduino IDE.")
+    FW.update(log=[], ok=None, board=board, port=port)
+    FW["thread"] = threading.Thread(target=_fw_run, args=(cli, board, port), daemon=True)
+    FW["thread"].start()
+    return {"ok": True}
+
+
+def act_fw_status(q):
+    return {"running": bool(FW["thread"] and FW["thread"].is_alive()), "ok": FW["ok"], "log": "\n".join(FW["log"][-250:])}
+
+
 def act_follow_settings(q):
     s = load_follow_settings()
     if isinstance(q.get("sign"), dict):
@@ -651,7 +797,10 @@ def act_follow_settings(q):
     return {"sign": s["sign"], "limits": {str(k): v for k, v in lim.items()}, "front": follow_zero(s)[1]}
 
 
-ACTIONS_JOBS.update({"head_status": act_head_status, "head_send": act_head_send, "head_reconnect": act_head_reconnect})
+ACTIONS_JOBS.update({"head_status": act_head_status, "head_send": act_head_send, "head_reconnect": act_head_reconnect,
+                     "head_scan": act_head_scan, "head_connect": act_head_connect, "head_disconnect": act_head_disconnect,
+                     "release_all": act_release_all, "hello": act_hello, "quit": act_quit,
+                     "fw_info": act_fw_info, "fw_upload": act_fw_upload, "fw_status": act_fw_status})
 ACTIONS_JOBS.update({"follow_start": act_follow_start, "follow_frame": act_follow_frame,
                      "follow_stop": act_follow_stop, "follow_settings": act_follow_settings})
 
@@ -765,7 +914,13 @@ td.ok{color:var(--ok);font-weight:600}td.bad{color:var(--bad);font-weight:700}td
 pre{background:#f6f5f2;border-radius:10px;padding:12px;white-space:pre-wrap;font-size:13px}
 #followMode iframe{display:block;width:100%;height:1400px;border:0;background:#ecebe6}
 #followMode.away{display:block!important;position:fixed;left:-20000px;top:0;width:1200px;height:900px;overflow:hidden}
-.hdbtn{background:#2b2a27;color:#fff;border:1px solid #2f6fdf;border-radius:8px;padding:6px 12px;font-weight:600}.hdbtn.ok{background:var(--ok);border-color:var(--ok)}.hdbtn.bad{border-color:var(--bad)}
+.cx{position:relative;margin-left:auto}#cxBtn{background:#2b2a27;color:#fff;border:1px solid #555;border-radius:8px;padding:6px 12px;font-weight:600;white-space:nowrap}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#888;margin-right:4px;vertical-align:0}.dot.ok{background:#2fbf64}.dot.bad{background:var(--bad)}.dot.wait{background:#e0a020}
+#cxPanel{position:absolute;right:0;top:calc(100% + 8px);width:380px;max-width:92vw;background:#fff;color:#1d1c1a;border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.25);padding:14px;z-index:20;font-size:14px}
+#cxPanel h4{margin:0 0 6px;font-size:13px;letter-spacing:.06em;text-transform:uppercase;color:#777}#cxPanel .st{font-weight:600;margin-bottom:4px}#cxPanel .why{color:#8a3b12;font-size:13px;margin:4px 0 8px;line-height:1.35}
+#cxPanel .row{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}#cxPanel button{padding:5px 10px}#cxPanel hr{border:0;border-top:1px solid var(--line);margin:12px 0}
+#cxPanel .dev{display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px solid #eee}#cxPanel .dev b{flex:1}#cxPanel .dev small{color:#777}#cxPanel .note{color:#777;font-size:12.5px;line-height:1.35}
+#fwLog{background:#141414;color:#d8d8d8;font:12px/1.4 ui-monospace,Consolas,monospace;padding:10px;border-radius:8px;max-height:420px;overflow:auto;white-space:pre-wrap}
 .tabs{display:inline-flex;background:#2b2a27;border-radius:9px;padding:3px}.tabs button{background:transparent;border:0;color:#bbb;padding:6px 14px;border-radius:7px}.tabs button.on{background:#fff;color:#1d1c1a;font-weight:600}
 #buildMode .bimg{width:100%;border-radius:12px;background:#f1efea;margin:4px 0 14px;max-height:420px;object-fit:contain}
 .blist{margin:6px 0;padding:0;list-style:none}.blist li{display:flex;gap:12px;align-items:flex-start;padding:9px 0;border-bottom:1px solid var(--line)}.blist li:last-child{border:0}
@@ -782,12 +937,13 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
 @media(max-width:760px){main{grid-template-columns:1fr}nav{position:static}.chips{grid-template-columns:repeat(2,1fr)}}
 </style></head><body>
 <header>
-  <h1>🐰 Bunny Arm</h1><span class="tabs"><button data-mode="build" class="on">Build</button><button data-mode="check">Check</button><button data-mode="move">Move</button><button data-mode="follow">Follow</button></span>
-  <label>Port <select id="port"></select></label><button id="refreshPorts" style="background:#2b2a27;color:#fff;border-color:#555">↻</button>
-  <span id="conn" class="pill">not checked</span><button id="hdBtn" class="hdbtn" title="The head's Bluetooth link. Arm Doctor keeps it up by itself; press to connect it again.">🔵 Connect head</button>
+  <h1>🐰 Bunny Arm</h1><span class="tabs"><button data-mode="build" class="on">Build</button><button data-mode="check">Check</button><button data-mode="move">Move</button><button data-mode="follow">Follow</button><button data-mode="fw">Head code</button></span>
+  <label title="The arm's servo bus adapter (USB). The head is in Connections on the right.">Arm port <select id="port"></select></label><button id="refreshPorts" style="background:#2b2a27;color:#fff;border-color:#555">↻</button>
+  <span id="conn" class="pill">not checked</span>
   <a href="/model" target="_blank" style="color:#fff;text-decoration:none;border:1px solid #555;border-radius:8px;padding:6px 12px">3D model ↗</a>
 <span class="sp"></span>
   <button id="lockAll" title="Locks every joint where it is now (40% torque)" style="background:#2b2a27;color:#fff;border-color:#555">🔒 Lock all</button><button class="danger" id="estop" title="Turns torque off on J1-J4">■ Torque OFF</button>
+  <span class="cx"><button id="cxBtn" title="The head's Bluetooth link and the arm's port"><i class="dot"></i> Head: … ▾</button><div id="cxPanel" hidden></div></span>
 </header>
 <main id="buildMode">
 <nav><div class="res" id="bprogTxt"></div><div class="prog"><i id="bprog"></i></div><ol id="bsteps"></ol></nav>
@@ -804,7 +960,7 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
 <section id="headRange">
   <h2>Head safe range</h2>
   <p class="lead">J5 (head roll) and the ears are small servos that can't report where they are, so you step them with the buttons instead of moving them by hand. Find both ends and the middle, then Save: the head keeps the range (even after power-off) and never goes past it. Arm Doctor connects to the head by itself, and the Follow page can stay open: its camera leaves the head alone for a few seconds after each step.</p>
-  <div class="row"><span class="res">Head:</span><span id="hdStat" class="res">looking for BunnyHead…</span><span class="res">(🔵 head button in the top bar to connect again)</span></div>
+  <div class="row"><span class="res">Head:</span><span id="hdStat" class="res">looking for BunnyHead…</span><span class="res">(Connections, at the right end of the top bar, to scan or connect)</span></div>
   <table><thead><tr><th>Joint</th><th style="width:34%">Servo (0 … 180°)</th><th>Now</th><th>Step</th><th>Set</th><th>Saved</th></tr></thead><tbody id="hdRows"></tbody></table>
   <div class="row"><button class="pri" id="hdSave" disabled>Save head range</button><button id="hdTest" disabled>Test: end, straight, other end</button><button id="hdCancel" disabled>Cancel (back to saved)</button></div>
   <div id="hdMsg"></div>
@@ -827,6 +983,15 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
 </section>
 </main>
 <div id="followMode" style="display:none"></div>
+<main id="fwMode" style="display:none"><section>
+  <h2>Head code (over USB)</h2>
+  <p class="lead">Uploads <code>firmware/head/BunnyHead/BunnyHead.ino</code> from this repo to the head through its own USB-C cable, with the Arduino tools already on this laptop (from Arduino IDE 2). Bluetooth isn't used. Plug the head's USB-C into the laptop first. The head restarts after the upload, and Arm Doctor reconnects its Bluetooth by itself.</p>
+  <div class="row"><label>Head's USB port <select id="fwPort" style="background:#fff;color:#1d1c1a;border-color:var(--line)"></select></label><button id="fwRefresh">↻</button>
+    <label>Board <select id="fwBoard" style="background:#fff;color:#1d1c1a;border-color:var(--line)"><option value="XIAO_ESP32C5">XIAO ESP32-C5 (the build)</option><option value="XIAO_ESP32S3">XIAO ESP32-S3</option></select></label></div>
+  <div class="row"><button class="pri" id="fwGo">Upload to the head</button><span id="fwState" class="res"></span></div>
+  <div id="fwMsg"></div>
+  <pre id="fwLog" hidden></pre>
+</section></main>
 <main id="checkMode" style="display:none">
 <nav><ol id="steps"></ol></nav>
 <div>
@@ -916,8 +1081,8 @@ $$("[data-k]").forEach(c=>c.onchange=save);
 
 async function ports(auto){
   const d=await api("ports"), sel=$("#port"), keep=load().port;
-  sel.innerHTML=d.ports.map(p=>`<option value="${p.device}">${p.device} — ${p.desc}</option>`).join("")||"<option value=''>no ports</option>";
-  const ad=d.ports.find(p=>p.adapter); if(keep&&d.ports.some(p=>p.device==keep))sel.value=keep; if(ad)sel.value=ad.device;
+  sel.innerHTML=d.ports.map(p=>`<option value="${p.device}">${p.device} — ${p.desc}${p.kind=="head"?" (the head's USB, not the arm)":p.kind=="arm"?" (servo adapter)":""}</option>`).join("")||"<option value=''>no ports</option>";
+  const ad=d.ports.find(p=>p.adapter); if(keep&&d.ports.some(p=>p.device==keep))sel.value=keep; else{const o=d.ports.find(p=>p.kind!="head");if(o)sel.value=o.device} if(ad)sel.value=ad.device;
   if(!d.ports.length){conn("bad","no ports");msg("#portMsg","bad","Windows doesn't see any COM port. Check the USB cable, try another USB port, or another cable (some are charge-only).");mark(0,"fail");return}
   if(ad){conn("ok",ad.device+" · adapter");msg("#portMsg","ok",`Found the servo adapter on <b>${ad.device}</b> (${ad.desc}).`);mark(0,"done")}
   else{conn("",sel.value);msg("#portMsg","warn","Ports found, but none looks like the CH343 adapter. Pick the right one in the Port menu at the top, or check the adapter's USB cable.")}
@@ -1131,7 +1296,7 @@ async function runAct(btn){const[k,j]=btn.dataset.act.split(":"),s=B[BS.cur],a=(
    else if(a.a=="check"){const d=await api("status");if(d.error)return say("bad",d.error);const r=d.rows[a.j];if(!r)return say("bad",`${NAME[a.j]} doesn't answer.`);
      const off=r.pos-2048;say(Math.abs(off)<=15?"ok":"bad",Math.abs(off)<=15?`${NAME[a.j]} at ${r.pos} (${off>=0?"+":""}${off}). Horn is on centre ✓`:`${NAME[a.j]} at ${r.pos} (${off>=0?"+":""}${off}): off centre. Pull the horn, press "Centre" again, refit.`)}
   }catch(e){say("bad",String(e))}}
-function setMode(m){$$(".tabs button").forEach(b=>b.classList.toggle("on",b.dataset.mode==m));$("#buildMode").style.display=m=="build"?"":"none";$("#checkMode").style.display=m=="check"?"":"none";$("#moveMode").style.display=m=="move"?"block":"none";if(m=="move")files();followShow(m=="follow");try{localStorage.setItem("bunnymode",m)}catch(e){}window.scrollTo(0,0)}
+function setMode(m){$$(".tabs button").forEach(b=>b.classList.toggle("on",b.dataset.mode==m));$("#buildMode").style.display=m=="build"?"":"none";$("#checkMode").style.display=m=="check"?"":"none";$("#moveMode").style.display=m=="move"?"block":"none";$("#fwMode").style.display=m=="fw"?"block":"none";if(m=="move")files();if(m=="fw")fwInfo();followShow(m=="follow");try{localStorage.setItem("bunnymode",m)}catch(e){}window.scrollTo(0,0)}
 // ================= FOLLOW TAB: the camera page (/follow/) inside this page =================
 // Loaded the first time you open the tab. Switching to another tab keeps it running (camera, arm and head carry on,
 // and the other tabs say "Busy with follow" while the arm follows): ■ Torque OFF in the top bar always stops it.
@@ -1194,12 +1359,12 @@ function hdStat(t){$("#hdStat").textContent=t}
 function hdShow(d){                          // Arm Doctor's head status, on this tab and in the top bar
   const was=HD.on;HD.on=!!d.connected;
   const t=HD.on?`connected (Bluetooth)${d.boot?" · last start: "+d.boot:""}${d.drops?" · dropped "+d.drops+"×":""}`:(d.head_error||"looking for BunnyHead…");
-  hdStat(t);const p=$("#hdBtn");if(p){p.className="hdbtn "+(HD.on?"ok":d.head=="no-bleak"?"bad":"");p.textContent=HD.on?"🔵 Head connected ✓":d.head=="connecting"?"🔵 Head: connecting…":"🔵 Connect head";p.title=t+(HD.on?"  (press to connect again)":"")}
+  hdStat(t);CX.st=d;cxButton();if(CX.open&&!CX.busy)cxDraw();
   if(HD.on&&!was&&!HD.saved)hdRead();
   if(HD.on!==was)drawHead();
 }
 async function hdPoll(){if(HD.polling)return;HD.polling=true;try{hdShow(await api("head_status"))}catch(e){hdStat("Arm Doctor isn't answering")}finally{HD.polling=false}}
-async function hdConnect(){hdStat("connecting…");$("#hdBtn").textContent="🔵 Head: connecting…";try{hdShow(await api("head_reconnect"))}catch(e){}}
+async function hdConnect(){hdStat("connecting…");try{hdShow(await api("head_connect"))}catch(e){}}
 async function hdSend(line,expect){
   if(!HD.on)return null;
   try{const d=await api("head_send",{line,expect,hold:HD_HOLD});hdShow(d);
@@ -1262,23 +1427,145 @@ async function hdTest(){
   HD.now={roll:r.zero,ears:HD.saved.ears.zero};drawHead();msg("#hdMsg","ok","Test done. If it went past where it should, step it again and Save.");
 }
 async function hdCancel(){HD.set={roll:{...HD.saved.roll},ears:{...HD.saved.ears}};HD.now={roll:HD.saved.roll.zero,ears:HD.saved.ears.zero};await hdSend("CENTER","ok");drawHead();msg("#hdMsg","","")}
-$("#hdBtn").onclick=hdConnect;$("#hdSave").onclick=hdSave;$("#hdTest").onclick=hdTest;$("#hdCancel").onclick=hdCancel;
+$("#hdSave").onclick=hdSave;$("#hdTest").onclick=hdTest;$("#hdCancel").onclick=hdCancel;
 drawHead();hdPoll();setInterval(hdPoll,1500);
+
+// ================= CONNECTIONS (right end of the top bar): the head's Bluetooth, the arm's port, release everything =================
+const CX={open:false,st:null,devs:null,scanning:false,busy:false,note:""};
+const escA=t=>String(t==null?"":t).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function cxState(d){if(!d)return["","Head: …"];if(d.connected)return["ok","Head: connected"];if(d.head=="off")return["","Head: disconnected"];
+  if(d.head=="no-bleak")return["bad","Head: needs setup"];return["wait",d.head=="connecting"?"Head: connecting…":"Head: looking…"]}
+function cxButton(){const[k,t]=cxState(CX.st);$("#cxBtn").innerHTML=`<i class="dot ${k}"></i> ${t} ▾`}
+function cxUp(s){if(s<90)return s+" s";if(s<5400)return Math.round(s/60)+" min";return(s/3600).toFixed(1)+" h"}
+function cxDraw(){
+  const d=CX.st||{},[k,t]=cxState(d),who=escA(d.picked||"BunnyHead")+(d.address?` <small>${escA(d.address)}</small>`:"");
+  let h=`<h4>Head · Bluetooth</h4><div class="st"><i class="dot ${k}"></i> ${d.connected?`Connected to ${who}`:escA(t.replace("Head: ",""))}</div>`;
+  if(d.connected)h+=`<div class="note">Up ${cxUp(d.up_s||0)}${d.boot?" · last start: "+escA(d.boot)+(d.boot=="brownout"?" (the servos pulled its power down)":""):""}${d.drops?" · dropped "+d.drops+"×":""}</div>`;
+  else if(d.head_error)h+=`<div class="why">${escA(d.head_error)}</div>`;
+  if(!d.connected&&d.head!="off"&&d.head!="no-bleak")h+=`<div class="note">Trying to connect to ${who}…</div>`;
+  h+=`<div class="row">${d.connected||d.want?`<button id="cxDisc">Disconnect</button>`:`<button class="pri" id="cxConn">Connect</button>`}<button id="cxScan" ${CX.scanning?"disabled":""}>${CX.scanning?"Scanning… (5 s)":"Scan for heads"}</button></div>`;
+  if(CX.devs){h+=CX.devs.length?CX.devs.map((v,i)=>`<div class="dev"><b>${escA(v.name)}${v.head?"":" <small>(not a head?)</small>"}<br><small>${escA(v.address)}${v.rssi!=null?" · signal "+v.rssi+" dBm":""}</small></b>${d.address==v.address&&d.connected?"<small>connected</small>":`<button data-dev="${i}" ${v.head?'class="pri"':""}>Connect</button>`}</div>`).join("")
+    :`<div class="why">No heads found. Is the head powered (the arm's 12 V on)? If another program or a Chrome tab holds it, it may not show up: close those and scan again.</div>`}
+  const pt=$("#port"),po=pt.options[pt.selectedIndex];
+  h+=`<hr><h4>Arm · servo bus</h4><div class="note">Port: <b>${escA(po?po.textContent:"none")}</b>. Change it with Arm port on the left.</div>`;
+  h+=`<hr><div class="row"><button class="danger" id="cxRel">Release everything</button><button id="cxQuit">Quit Arm Doctor</button></div><div class="note">Release everything stops follow, recording and playback (the servo port is free) and disconnects the head. Quit does the same and closes Arm Doctor.${CX.note?"<br><b>"+escA(CX.note)+"</b>":""}</div>`;
+  $("#cxPanel").innerHTML=h;
+  const on=(id,f)=>{const b=$("#"+id);if(b)b.onclick=f};
+  on("cxConn",async()=>{CX.note="";hdShow(await api("head_connect"))});
+  on("cxDisc",async()=>{CX.note="";hdShow(await api("head_disconnect"))});
+  on("cxScan",async()=>{CX.scanning=true;cxDraw();try{const r=await api("head_scan",{seconds:5});CX.devs=r.devices||[];CX.note=r.ok?"":(r.error||"");hdShow(r)}catch(e){CX.note="Scan failed"}CX.scanning=false;cxDraw()});
+  $$("#cxPanel [data-dev]").forEach(b=>b.onclick=async()=>{const v=CX.devs[+b.dataset.dev];CX.note="";hdShow(await api("head_connect",{address:v.address,name:v.name}))});
+  on("cxRel",async()=>{const r=await api("release_all");CX.note="Released: the servo port is free and the head is disconnected.";hdShow(r)});
+  on("cxQuit",async()=>{if(!confirm("Quit Arm Doctor? It lets go of the arm and the head."))return;try{await api("quit")}catch(e){}document.body.innerHTML='<p style="font:16px sans-serif;padding:40px">Arm Doctor is closed. The arm and the head are free. Start it again with ARM_DOCTOR.bat.</p>'});
+}
+$("#cxBtn").onclick=e=>{e.stopPropagation();CX.open=!CX.open;$("#cxPanel").hidden=!CX.open;if(CX.open)cxDraw()};
+$("#cxPanel").onclick=e=>e.stopPropagation();
+document.addEventListener("click",()=>{if(CX.open){CX.open=false;$("#cxPanel").hidden=true}});
+cxButton();
+
+// ================= HEAD CODE: upload BunnyHead.ino over the head's USB cable =================
+const FWS={poll:null};
+async function fwInfo(){
+  const d=await api("fw_info"),sel=$("#fwPort"),keep=sel.value;
+  sel.innerHTML=d.ports.map(p=>`<option value="${escA(p.device)}" ${p.kind=="arm"?"disabled":""}>${escA(p.device)} — ${escA(p.desc)}${p.kind=="head"?" (looks like the head)":p.kind=="arm"?" (the arm's servo adapter)":""}</option>`).join("")||"<option value=''>no USB ports</option>";
+  const hd=d.ports.find(p=>p.kind=="head");if(keep&&d.ports.some(p=>p.device==keep&&p.kind!="arm"))sel.value=keep;else if(hd)sel.value=hd.device;else{const o=d.ports.find(p=>p.kind!="arm");if(o)sel.value=o.device}
+  if(!d.sketch)msg("#fwMsg","bad","Can't find firmware/head/BunnyHead/BunnyHead.ino next to this app. Keep the repo's folders as they are.");
+  else if(!d.cli)msg("#fwMsg","warn","Arduino tools not found on this laptop. Install Arduino IDE 2 (it includes them), then come back. Or upload BunnyHead.ino from the Arduino IDE: Board XIAO_ESP32C5, USB CDC On Boot Enabled.");
+  else if(!hd)msg("#fwMsg","warn","No port looks like the head yet. Plug the head's USB-C into this laptop and press ↻. If it still doesn't show, hold BOOT on the head while you plug it in.");
+  else msg("#fwMsg","ok",`Head found on <b>${escA(hd.device)}</b>. Arduino tools found.`);
+  if(d.running)fwPoll();
+}
+async function fwPoll(){clearInterval(FWS.poll);$("#fwLog").hidden=false;$("#fwGo").disabled=true;
+  FWS.poll=setInterval(async()=>{const r=await api("fw_status"),L=$("#fwLog"),end=L.scrollTop+L.clientHeight>=L.scrollHeight-20;L.textContent=r.log;if(end)L.scrollTop=L.scrollHeight;
+    $("#fwState").textContent=r.running?"uploading…":r.ok?"done ✓":r.ok===false?"failed":"";
+    if(!r.running){clearInterval(FWS.poll);$("#fwGo").disabled=false;msg("#fwMsg",r.ok?"ok":"bad",r.ok?"Uploaded. The head is restarting with the new code.":"It didn't upload: the log below says why.")}},700)}
+$("#fwGo").onclick=async()=>{const port=$("#fwPort").value,board=$("#fwBoard").value;if(!port)return msg("#fwMsg","warn","Pick the head's USB port.");
+  const d=await api("fw_upload",{port,board});if(d.error)return msg("#fwMsg","bad",escA(d.error));msg("#fwMsg","info","Compiling and uploading… keep the head plugged in.");fwPoll()};
+$("#fwRefresh").onclick=fwInfo;
 </script></body></html>"""
 
 
+def _other_copy():
+    """An Arm Doctor that's already running on this laptop answers on our port."""
+    import urllib.request
+    try:
+        r = urllib.request.urlopen(urllib.request.Request(f"http://{HOST}:{PORT_HTTP}/api/hello", data=b"{}", method="POST"), timeout=1.5)
+        return json.loads(r.read() or b"{}")
+    except Exception as e:
+        return {"app": "?"} if "refused" not in str(e).lower() and "10061" not in str(e) else None
+
+
+def _take_over():
+    """Close an older Arm Doctor that is still running (a hidden window, an old console), so it lets go of the arm and the head."""
+    import urllib.request
+    other = _other_copy()
+    if not other: return True
+    print("An older Arm Doctor is still running. Closing it so it lets go of the arm and the head…")
+    try: urllib.request.urlopen(urllib.request.Request(f"http://{HOST}:{PORT_HTTP}/api/quit", data=b"{}", method="POST"), timeout=3)
+    except Exception: pass
+    for _ in range(40):
+        time.sleep(0.25)
+        if not _other_copy(): return True
+    return False
+
+
+def _on_close_signals():
+    """Ctrl+C, closing the console window, or Windows logging off: let go of everything first."""
+    import atexit, signal
+    atexit.register(cleanup)
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            try: signal.signal(getattr(signal, name), lambda *_: shutdown())
+            except Exception: pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            HANDLER = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
+            def on_event(ev):               # 2 = the console window was closed, 5/6 = log off / shut down
+                cleanup(); return 0
+            _on_close_signals.keep = HANDLER(on_event)
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(_on_close_signals.keep, True)
+        except Exception: pass
+
+
 def main():
-    srv = ThreadingHTTPServer((HOST, PORT_HTTP), H)
+    if not _take_over():
+        sys.exit(f"Another program is using port {PORT_HTTP} and won't close. Close the other Arm Doctor window, "
+                 "or end python.exe in Task Manager, then start Arm Doctor again.")
+    try: srv = ThreadingHTTPServer((HOST, PORT_HTTP), H)
+    except OSError as e: sys.exit(f"Can't start on port {PORT_HTTP}: {e}. Close the other Arm Doctor, then try again.")
     url = f"http://{HOST}:{PORT_HTTP}/"
+    _on_close_signals()
     print(f"Arm Doctor running at {url}" + ("  (DEMO: fake servos)" if DEMO else ""))
-    print("Keep this window open. Close it (or Ctrl+C) when you're done.")
-    h = head_link.get(DEMO)                         # starts looking for the head now, so it's connected before any page opens
+    h = head_link.get(DEMO)                         # starts looking for the head now, so it's connected before the window opens
     if h.state == "no-bleak": print("Head: " + h.error)
-    else: print("Head: Arm Doctor connects to BunnyHead over Bluetooth by itself. No page needs to connect it.")
+    else: print("Head: Arm Doctor holds the head's Bluetooth link. Connections (top right) scans, connects and disconnects it.")
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    if "--browser" not in sys.argv:
+        try:
+            import webview                          # pywebview: Arm Doctor in its own window (Edge WebView2 on Windows)
+        except ImportError:
+            webview = None
+            print("pywebview isn't installed, so Arm Doctor opens in your browser instead. ARM_DOCTOR.bat installs it.")
+        if webview:
+            print("Arm Doctor is open in its own window. Closing the window lets go of the arm and the head.")
+            store = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".window")   # keeps the Follow page's settings between runs
+            try:
+                webview.create_window("Bunny Arm · Arm Doctor" + (" (demo)" if DEMO else ""), url, width=1440, height=940, min_size=(900, 600))
+                try: webview.start(private_mode=False, storage_path=store)
+                except TypeError: webview.start()
+            except Exception as e:
+                print(f"The Arm Doctor window couldn't open ({e}), so it opens in your browser instead.")
+            else:
+                shutdown()
+    print("Keep this window open. Close it (or Ctrl+C) when you're done: that lets go of the arm and the head.")
     try: webbrowser.open(url)
     except Exception: pass
-    try: srv.serve_forever()
-    except KeyboardInterrupt: pass
+    try:
+        while True: time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    shutdown()
 
 
 if __name__ == "__main__":

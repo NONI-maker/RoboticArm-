@@ -1,3 +1,4 @@
 feetech-servo-sdk
 pyserial
 bleak
+pywebview

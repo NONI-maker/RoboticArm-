@@ -9,6 +9,7 @@ if [ ! -x ".venv/bin/python" ]; then
   ".venv/bin/python" -m pip install -r requirements.txt || { echo "Install failed (no internet?)."; read -n1; exit 1; }
 fi
 ".venv/bin/python" -c "import bleak" 2>/dev/null || ".venv/bin/python" -m pip install bleak   # Bluetooth for the head, once
+".venv/bin/python" -c "import webview" 2>/dev/null || ".venv/bin/python" -m pip install pywebview   # Arm Doctor in its own window, once
 echo "Serial ports on this Mac:"
 ".venv/bin/python" -m serial.tools.list_ports -v
 echo
