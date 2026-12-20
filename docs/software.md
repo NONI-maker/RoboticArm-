@@ -24,17 +24,22 @@ python software\arm_doctor.py --demo  :: fake servos, to try the app without the
 
 Arm Doctor opens in **its own window** (pywebview; `ARM_DOCTOR.bat` installs it). It's the only program that holds the arm's servo port and the head's Bluetooth link, and closing the window lets go of both. Starting it again first closes an older copy that's still running, so nothing stays held and you never need to restart the laptop. Add `--browser` to use a Chrome tab at http://127.0.0.1:8765 instead.
 
-Five tabs:
+Six tabs:
 
 - **Build:** every assembly step with the laptop buttons for it (scan, set ID, centre, status). The Print step lists every file in `hardware/stl/` for download.
 - **Check:** servo health check (bus scan, readings, hand check, move check, report).
 - **Move:** measure the safe range, record and play back moves. **Head safe range**: J5 and the ears (step to each end, Save; the head stores it). See [head.md](head.md).
 - **Follow:** the camera page (below), inside Arm Doctor.
+- **Poses:** every pose (Upright, Bunny, Fold, Mantis, Nap, Reach, Stretch, plus yours) with **Go** (glides there, into and out of Fold through Bunny), **Teach** (torque off, set it by hand, save over the pose or as a new one; **Undo** puts back the previous values; a pose outside the safe range is refused) and Delete for your own. Taught poses are saved in `software/poses.json`, and the Follow tab's moods, pose check and demo use them too. Below: **Animations** (play any recording, including the Blender exports `Demo_hello` and `Test_J1_plus10`), **Dance** (beat from the microphone or a set tempo; hops, butt wiggle, base turns from Bunny, faces and the gripper on the head, at most one head command per beat) and the **Blender live link** status.
 - **Head code:** uploads `firmware/head/BunnyHead/BunnyHead.ino` to the head over its own USB-C cable, with the Arduino tools that come with Arduino IDE 2 (`arduino-cli`). Pick the head's USB port (marked "looks like the head") and the board, press Upload, and the log shows the compile and upload. The arm's servo adapter can't be picked here.
 
 **Connections** (right end of the top bar): the head's Bluetooth link and the arm's port in one menu. Scan for heads, pick one, Connect or Disconnect, and see why it isn't connected if it isn't. Arm Doctor remembers the head you picked (`head_settings.json`) and reconnects by itself when the link drops. **Release everything** stops follow, recording and playback (the servo port is free) and disconnects the head; **Quit** does the same and closes Arm Doctor. The arm's port stays on the left as **Arm port**. Needs the `bleak` package, which `ARM_DOCTOR.bat` installs the first time.
 
 The 3D model button opens `hardware/viewer/vb11.html`. The app finds `hardware/` through the relative path `../hardware`, so keep the repo layout.
+
+**One safety layer.** Everything that moves the arm live (the Follow tab, Poses, Dance, the Blender live link) sends joint angles to Arm Doctor's follow loop, and only the follow loop talks to the servos. It holds every joint inside its saved safe range (anything past it is held at the edge and reported as "clamped"), refuses jumps over 1500 steps, keeps the servos' speed and acceleration limits (speed 400, or 800 for the base and wrist during a dance), parks the arm upright if frames stop for 10 s, and stops at 60 °C. One source drives at a time: frames from another source are ignored until the current one has been quiet for 1 s. Recordings are checked against the safe ranges before the first move. (The collision gate in the bunny-arm folder isn't in this repo yet.)
+
+**Blender live link** (`software/blender/bunny_live_link.py`): open the arm's rig in Blender, run the script, and use the **Bunny Arm** tab in the 3D view's sidebar: Start live link (Arm Doctor glides upright, then follows the rig), Play on the arm (plays the timeline), Stop. It reads each J1–J4 bone's angle and sends it to Arm Doctor 20 times a second; the panel shows when a joint was clamped.
 
 ## desk_arm_bus.py (command line)
 

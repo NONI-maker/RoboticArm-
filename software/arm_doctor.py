@@ -461,7 +461,8 @@ J1_SAFE = (1707, 4038)        # the base's safe travel, measured by hand (Jin, D
 J1_FRONT = 3091               # base position that faces the person at the laptop; follow_settings.json "j1_front" overrides
 FOLLOW_HZ, HOLD_AFTER, PARK_AFTER, HOT_C = 20, 1.0, 10.0, 60
 FAST_JOINTS, FAST_SPEED, FAST_ACC = (1, 4), 800, 50   # base + wrist, only while the page asks (the happy dance, ~1.2 s)
-F = {"target": {}, "t": 0.0, "end": False, "sent": {}, "temp": {}, "refused": 0, "sign": {}, "fast": False}
+F = {"target": {}, "t": 0.0, "end": False, "sent": {}, "temp": {}, "refused": 0, "sign": {}, "fast": False,
+     "src": "", "src_t": 0.0, "clamped": {}}      # src: who drives the arm now (follow, poses, dance, blender); clamped: per joint, this run
 GUESS_J4 = 15                 # deg: until the wrist's direction is checked, it only nods this far
 
 
@@ -543,7 +544,7 @@ def _follow(b, limit_pct=40):
     zero = follow_zero(s)
     home = {i: clamp(i, zero[i]) for i in JOINTS}               # base facing you, the rest straight up
     if not _glide(b, home, "Moving slowly to face you…"): return
-    sent = dict(home); F.update(sent=sent, refused=0)
+    sent = dict(home); F.update(sent=sent, refused=0, clamped={})
     W["msg"] = "Following"
     last_read = last_temp = 0.0
     bad = 0                                                     # readings in a row that came back garbled
@@ -565,7 +566,9 @@ def _follow(b, limit_pct=40):
                     if i in (2, 3): continue       #   shoulder and elbow stay upright (a wrong guess could hit the desk)
                     sg = 1                         #   base and wrist: a guess (Flip on the page if it's wrong)
                     if i == 4: deg = max(-GUESS_J4, min(GUESS_J4, deg))
-                p = clamp(i, zero[i] + sg * float(deg) * STEPS_PER_DEG)
+                raw = zero[i] + sg * float(deg) * STEPS_PER_DEG
+                p = clamp(i, raw)
+                if abs(p - raw) > 2: F["clamped"][i] = F["clamped"].get(i, 0) + 1   # asked past the safe range: held at its edge
                 if abs(p - sent[i]) > 1500: F["refused"] += 1; continue    # same rule as playback
                 if p != sent[i]: out[i] = p
             _send_goals(b, out); sent.update(out)
@@ -612,6 +615,17 @@ def act_follow_start(q):
 
 
 def act_follow_frame(q):
+    """One frame of joint angles (degrees) for the arm. Everything that moves the arm live (the Follow tab, Poses, Dance,
+    the Blender live link) comes through here into the follow loop, so the same safety applies to all of it: each joint
+    held inside its saved safe range (clamped, and counted in "clamped"), no jump over 1500 steps, the servos' own speed
+    and acceleration limits, the watchdog that parks the arm when frames stop, and the temperature stop.
+    One driver at a time: a frame from another source is ignored while the current one is still sending."""
+    src = str(q.get("source") or "follow")[:16]
+    now = time.time()
+    if src != F["src"] and now - F["src_t"] < 1.0:
+        following = busy() and W["mode"] == "follow"
+        return {"following": following, "busy_with": F["src"], "msg": W["msg"], "error": W["error"], "pos": W["pos"]}
+    F["src"], F["src_t"] = src, now
     t = q.get("q") or {}
     F["target"] = {i: float(t[k]) for i, k in zip(JOINTS, ("q1", "q2", "q3", "q4"))
                    if isinstance(t.get(k), (int, float)) and -180 <= t[k] <= 180}      # also drops NaN
@@ -619,7 +633,7 @@ def act_follow_frame(q):
     F["fast"] = bool(q.get("fast"))
     following = busy() and W["mode"] == "follow"
     return {"following": following, "msg": W["msg"], "error": W["error"], "pos": W["pos"], "sent": F["sent"],
-            "temp": F["temp"], "refused": F["refused"]}
+            "temp": F["temp"], "refused": F["refused"], "clamped": {str(k): v for k, v in F["clamped"].items()}, "source": src}
 
 
 def act_follow_stop(q):
@@ -785,6 +799,107 @@ def act_fw_status(q):
     return {"running": bool(FW["thread"] and FW["thread"].is_alive()), "ok": FW["ok"], "log": "\n".join(FW["log"][-250:])}
 
 
+# ---------------------------------------------------------------- poses: named arm poses in degrees (poses.json)
+# The built-in ones are the Follow page's (upright, bunny, fold, mantis, nap, reach, stretch). Teach mode overwrites one with
+# what the real arm reads (the previous values are kept for one Undo) or saves a new one. A pose outside the safe range is refused.
+POSES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "poses.json")
+BUILTIN_POSES = {
+    "upright": {"q1": 0, "q2": 0, "q3": 0, "q4": 0},
+    "bunny": {"q1": 0, "q2": -80, "q3": 105, "q4": -26},
+    "fold": {"q1": 0, "q2": -45, "q3": 138, "q4": 0},
+    "mantis": {"q1": -20, "q2": -25, "q3": 40, "q4": 75},
+    "nap": {"q1": 0, "q2": -50, "q3": 140, "q4": -75},
+    "reach": {"q1": 0, "q2": 10, "q3": 0, "q4": -25},
+    "stretch": {"q1": 0, "q2": 0, "q3": 0, "q4": -25},
+}
+
+
+def load_poses():
+    out = {k: {"q": dict(v), "builtin": True} for k, v in BUILTIN_POSES.items()}
+    try:
+        with open(POSES_FILE) as f: saved = json.load(f)
+        for k, v in saved.items():
+            if isinstance(v, dict) and isinstance(v.get("q"), dict): out[k] = {**out.get(k, {}), **v, "builtin": k in BUILTIN_POSES}
+    except Exception:
+        pass
+    return out
+
+
+def _pose_problem(qd):
+    """Why these angles can't be a pose (outside a joint's safe range), or None."""
+    s = load_follow_settings(); zero = follow_zero(s); lim = follow_limits()
+    for i, k in zip(JOINTS, ("q1", "q2", "q3", "q4")):
+        v = qd.get(k)
+        if not isinstance(v, (int, float)) or not -180 <= v <= 180: return f"{NAMES[i]} has no angle"
+        sg = int(s["sign"].get(str(i), 0)) or 1
+        st = zero[i] + sg * v * STEPS_PER_DEG
+        lo, hi = lim.get(i, (0, 4095))
+        if not lo <= st <= hi:
+            return f"{NAMES[i]} at {v:.0f}° is outside its safe range ({lo}–{hi} steps)"
+    return None
+
+
+def act_poses(q):
+    return {"poses": load_poses()}
+
+
+def act_pose_save(q):
+    name = "".join(c for c in str(q.get("name", "")).strip().lower() if c.isalnum() or c in "-_ ")[:30].strip()
+    if not name: raise BusError("Give the pose a name.")
+    qd = {k: round(float(q["q"][k]), 1) for k in ("q1", "q2", "q3", "q4")} if isinstance(q.get("q"), dict) else {}
+    why = _pose_problem(qd)
+    if why: raise BusError(f"Not saved: {why}. Move it back inside, or redo Safe range for that joint.")
+    try:
+        with open(POSES_FILE) as f: saved = json.load(f)
+    except Exception:
+        saved = {}
+    old = load_poses().get(name)
+    saved[name] = {"q": qd, "prev": old["q"] if old else None, "taught": time.strftime("%Y-%m-%d %H:%M")}
+    with open(POSES_FILE, "w") as f: json.dump(saved, f, indent=2)
+    return {"ok": True, "poses": load_poses()}
+
+
+def act_pose_undo(q):
+    name = str(q.get("name", ""))
+    try:
+        with open(POSES_FILE) as f: saved = json.load(f)
+    except Exception:
+        saved = {}
+    e = saved.get(name)
+    if not e: raise BusError("Nothing to undo for that pose.")
+    prev = e.get("prev")
+    if prev and prev != BUILTIN_POSES.get(name):
+        saved[name] = {"q": prev, "prev": None}
+    else:
+        saved.pop(name)                                       # back to the built-in values (or gone, for a new pose)
+    with open(POSES_FILE, "w") as f: json.dump(saved, f, indent=2)
+    return {"ok": True, "poses": load_poses()}
+
+
+def act_pose_delete(q):
+    name = str(q.get("name", ""))
+    if name in BUILTIN_POSES: raise BusError("Built-in poses can't be deleted (Undo puts back their original values).")
+    try:
+        with open(POSES_FILE) as f: saved = json.load(f)
+    except Exception:
+        saved = {}
+    saved.pop(name, None)
+    with open(POSES_FILE, "w") as f: json.dump(saved, f, indent=2)
+    return {"ok": True, "poses": load_poses()}
+
+
+def act_link_start(q):
+    """For Poses, Dance and the Blender live link: start the follow loop if it isn't running (it glides upright first)."""
+    if busy() and W["mode"] == "follow": return {"ok": True, "following": True}
+    if busy(): raise BusError(f"Busy with {W['mode']}. Press Stop first.")
+    return act_follow_start(q)
+
+
+def act_link_status(q):
+    return {"following": busy() and W["mode"] == "follow", "source": F["src"], "age": round(time.time() - F["src_t"], 1),
+            "msg": W["msg"], "error": W["error"], "clamped": {str(k): v for k, v in F["clamped"].items()}, "refused": F["refused"]}
+
+
 def act_follow_settings(q):
     s = load_follow_settings()
     if isinstance(q.get("sign"), dict):
@@ -801,6 +916,8 @@ ACTIONS_JOBS.update({"head_status": act_head_status, "head_send": act_head_send,
                      "head_scan": act_head_scan, "head_connect": act_head_connect, "head_disconnect": act_head_disconnect,
                      "release_all": act_release_all, "hello": act_hello, "quit": act_quit,
                      "fw_info": act_fw_info, "fw_upload": act_fw_upload, "fw_status": act_fw_status})
+ACTIONS_JOBS.update({"poses": act_poses, "pose_save": act_pose_save, "pose_undo": act_pose_undo, "pose_delete": act_pose_delete,
+                     "link_start": act_link_start, "link_status": act_link_status})
 ACTIONS_JOBS.update({"follow_start": act_follow_start, "follow_frame": act_follow_frame,
                      "follow_stop": act_follow_stop, "follow_settings": act_follow_settings})
 
@@ -937,7 +1054,7 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
 @media(max-width:760px){main{grid-template-columns:1fr}nav{position:static}.chips{grid-template-columns:repeat(2,1fr)}}
 </style></head><body>
 <header>
-  <h1>🐰 Bunny Arm</h1><span class="tabs"><button data-mode="build" class="on">Build</button><button data-mode="check">Check</button><button data-mode="move">Move</button><button data-mode="follow">Follow</button><button data-mode="fw">Head code</button></span>
+  <h1>🐰 Bunny Arm</h1><span class="tabs"><button data-mode="build" class="on">Build</button><button data-mode="check">Check</button><button data-mode="move">Move</button><button data-mode="follow">Follow</button><button data-mode="poses">Poses</button><button data-mode="fw">Head code</button></span>
   <label title="The arm's servo bus adapter (USB). The head is in Connections on the right.">Arm port <select id="port"></select></label><button id="refreshPorts" style="background:#2b2a27;color:#fff;border-color:#555">↻</button>
   <span id="conn" class="pill">not checked</span>
   <a href="/model" target="_blank" style="color:#fff;text-decoration:none;border:1px solid #555;border-radius:8px;padding:6px 12px">3D model ↗</a>
@@ -983,6 +1100,40 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
 </section>
 </main>
 <div id="followMode" style="display:none"></div>
+<main id="posesMode" style="display:none">
+<section>
+  <h2>Poses</h2>
+  <p class="lead">Press <b>Go</b> and the arm glides there (into and out of Fold through Bunny). <b>Teach</b> turns the torque off so you can set the pose by hand, then saves what the arm reads, over that pose or as a new one. Every move goes through Arm Doctor's safety: each joint stays inside its saved safe range (anything past it is held at the edge and shown here), the servos' own speed and acceleration limits, and the watchdog. A taught pose outside the safe range is refused.</p>
+  <table><thead><tr><th>Pose</th><th>J1 · J2 · J3 · J4 (°)</th><th></th></tr></thead><tbody id="pzRows"></tbody></table>
+  <div class="row"><button id="pzNew">+ Teach a new pose</button><button id="pzRelease">Stop (glide upright and hold)</button><span id="pzState" class="res"></span></div>
+  <div id="pzTeach" hidden style="margin-top:10px;padding:12px;border:2px solid var(--warn,#e0a020);border-radius:10px">
+    <b>Teach mode: torque is off and the arm is limp. Hold it.</b> Set the pose by hand, then save. <span id="pzTeachName"></span>
+    <div class="row"><button class="pri" id="pzTeachSave">Save over this pose</button><input type="text" id="pzTeachNew" placeholder="or a new name" size="14"><button id="pzTeachSaveNew">Save as new</button><button id="pzTeachCancel">Cancel</button></div>
+  </div>
+  <div id="pzMsg"></div>
+</section>
+<section>
+  <h2>Animations</h2>
+  <p class="lead">Recordings in <code>software/recordings</code> (yours, plus the ones exported from the Blender rig). Arm Doctor checks the whole recording against the safe ranges before the first move, then plays it at the servos' safe speed. The Follow tab's ✦ Play demo plays the showcase with the head.</p>
+  <div class="row"><select id="pzRec" style="background:#fff;color:#1d1c1a;border-color:var(--line)"></select><button class="pri" id="pzPlay">Play</button><button id="pzStop">Stop</button></div>
+  <div id="pzRecMsg"></div>
+</section>
+<section>
+  <h2>Dance</h2>
+  <p class="lead">Bunny dances to the beat from the microphone (hold it near the speaker, or play music on the laptop), or to a set tempo. Small hops, butt wiggles and base turns from the Bunny pose, faces on the head and the gripper on the beat. Moves stay small and go through the same safety as everything else; the head gets at most one command per beat, so its 5 V isn't pulled by everything at once.</p>
+  <div class="row"><label>Beat from <select id="dzSrc" style="background:#fff;color:#1d1c1a;border-color:var(--line)"><option value="mic">Microphone</option><option value="bpm">Set tempo</option></select></label>
+    <label>Tempo <input type="number" id="dzBpm" value="100" min="60" max="160" style="width:64px"> BPM</label>
+    <label>Size <select id="dzSize" style="background:#fff;color:#1d1c1a;border-color:var(--line)"><option value="0.6">small</option><option value="1" selected>medium</option><option value="1.4">big</option></select></label></div>
+  <div class="row" id="dzMoves"></div>
+  <div class="row"><button class="pri" id="dzGo">♪ Dance</button><button id="dzStop">Stop</button><span id="dzState" class="res"></span><span id="dzBeat" style="display:inline-block;width:14px;height:14px;border-radius:50%;background:#ccc"></span></div>
+  <div id="dzMsg"></div>
+</section>
+<section>
+  <h2>Blender live link</h2>
+  <p class="lead">Animate the rig in Blender and the real arm follows. In Blender: open the arm's rig (<code>bunny_arm_vb11.blend</code>), Scripting → Open <code>software/blender/bunny_live_link.py</code> → Run Script, then the <b>Bunny Arm</b> tab in the 3D view's sidebar (N): <b>Start live link</b>, pose the rig or <b>Play on the arm</b>. Blender only sends angles to Arm Doctor, so the same safe ranges, speed limits and watchdog apply.</p>
+  <div class="row"><span class="res">Now:</span><span id="blState" class="res">–</span></div>
+</section>
+</main>
 <main id="fwMode" style="display:none"><section>
   <h2>Head code (over USB)</h2>
   <p class="lead">Uploads <code>firmware/head/BunnyHead/BunnyHead.ino</code> from this repo to the head through its own USB-C cable, with the Arduino tools already on this laptop (from Arduino IDE 2). Bluetooth isn't used. Plug the head's USB-C into the laptop first. The head restarts after the upload, and Arm Doctor reconnects its Bluetooth by itself.</p>
@@ -1296,7 +1447,7 @@ async function runAct(btn){const[k,j]=btn.dataset.act.split(":"),s=B[BS.cur],a=(
    else if(a.a=="check"){const d=await api("status");if(d.error)return say("bad",d.error);const r=d.rows[a.j];if(!r)return say("bad",`${NAME[a.j]} doesn't answer.`);
      const off=r.pos-2048;say(Math.abs(off)<=15?"ok":"bad",Math.abs(off)<=15?`${NAME[a.j]} at ${r.pos} (${off>=0?"+":""}${off}). Horn is on centre ✓`:`${NAME[a.j]} at ${r.pos} (${off>=0?"+":""}${off}): off centre. Pull the horn, press "Centre" again, refit.`)}
   }catch(e){say("bad",String(e))}}
-function setMode(m){$$(".tabs button").forEach(b=>b.classList.toggle("on",b.dataset.mode==m));$("#buildMode").style.display=m=="build"?"":"none";$("#checkMode").style.display=m=="check"?"":"none";$("#moveMode").style.display=m=="move"?"block":"none";$("#fwMode").style.display=m=="fw"?"block":"none";if(m=="move")files();if(m=="fw")fwInfo();followShow(m=="follow");try{localStorage.setItem("bunnymode",m)}catch(e){}window.scrollTo(0,0)}
+function setMode(m){$$(".tabs button").forEach(b=>b.classList.toggle("on",b.dataset.mode==m));$("#buildMode").style.display=m=="build"?"":"none";$("#checkMode").style.display=m=="check"?"":"none";$("#moveMode").style.display=m=="move"?"block":"none";$("#fwMode").style.display=m=="fw"?"block":"none";$("#posesMode").style.display=m=="poses"?"block":"none";if(m=="poses")pzLoad();if(m=="move")files();if(m=="fw")fwInfo();followShow(m=="follow");try{localStorage.setItem("bunnymode",m)}catch(e){}window.scrollTo(0,0)}
 // ================= FOLLOW TAB: the camera page (/follow/) inside this page =================
 // Loaded the first time you open the tab. Switching to another tab keeps it running (camera, arm and head carry on,
 // and the other tabs say "Busy with follow" while the arm follows): ■ Torque OFF in the top bar always stops it.
@@ -1482,6 +1633,145 @@ async function fwPoll(){clearInterval(FWS.poll);$("#fwLog").hidden=false;$("#fwG
 $("#fwGo").onclick=async()=>{const port=$("#fwPort").value,board=$("#fwBoard").value;if(!port)return msg("#fwMsg","warn","Pick the head's USB port.");
   const d=await api("fw_upload",{port,board});if(d.error)return msg("#fwMsg","bad",escA(d.error));msg("#fwMsg","info","Compiling and uploading… keep the head plugged in.");fwPoll()};
 $("#fwRefresh").onclick=fwInfo;
+
+// ================= POSES, ANIMATIONS, DANCE, BLENDER LINK =================
+// Everything here moves the arm through Arm Doctor's follow loop (follow_frame), the one place the safety rules live:
+// safe ranges (clamped and counted), no big jumps, the servos' speed and acceleration limits, the watchdog, the temperature stop.
+const PZ={poses:{},sign:{},front:3091,q:null,anim:null,hold:null,teach:null,clamped:{}};
+const QK=["q1","q2","q3","q4"],SPD=4096/360;
+const pzSleep=ms=>new Promise(r=>setTimeout(r,ms));
+function pzDeg(pos){if(!pos)return null;const q={};for(const i of [1,2,3,4]){const st=pos[i]??pos[String(i)];if(st==null)return null;const sg=+PZ.sign[i]||1,z=i==1?PZ.front:2048;q["q"+i]=sg*(st-z)/SPD}return q}
+function pzFmt(q){return QK.map(k=>(q[k]>=0?"":"")+Math.round(q[k])).join(" · ")}
+function pzSafety(d,box){
+  if(!d)return;if(d.busy_with){msg(box,"warn",`The ${escA(d.busy_with)} is driving the arm right now. Stop it there first.`);return}
+  if(d.error){msg(box,"bad",escA(d.error));return}
+  const c=d.clamped||{},n=Object.entries(c).filter(([k,v])=>v>0);
+  if(n.length&&JSON.stringify(c)!==JSON.stringify(PZ.clamped)){PZ.clamped=c;msg(box,"warn","Held at the safe range edge: "+n.map(([k,v])=>`J${k} (${v}×)`).join(", ")+". That joint can't go further than its saved safe range.")}
+}
+async function pzLoad(){
+  try{const d=await api("poses");PZ.poses=d.poses||{}}catch(e){}
+  try{const f=await api("follow_settings");PZ.sign=f.sign||{};PZ.front=f.front||3091}catch(e){}
+  try{const r=await api("files");$("#pzRec").innerHTML=(r.recordings||[]).map(n=>`<option>${escA(n)}</option>`).join("")||"<option value=''>no recordings yet</option>"}catch(e){}
+  pzDraw();dzMovesDraw();
+}
+function pzDraw(){
+  $("#pzRows").innerHTML=Object.entries(PZ.poses).map(([n,v])=>`<tr><td><b>${escA(n)}</b>${v.builtin?"":" <small>(yours)</small>"}${v.taught?` <small>taught ${escA(v.taught)}</small>`:""}</td><td>${pzFmt(v.q)}</td>
+    <td style="white-space:nowrap"><button data-go="${escA(n)}">Go</button> <button data-teach="${escA(n)}">Teach</button>${v.prev||(!v.builtin)||v.taught?` <button data-undo="${escA(n)}">Undo</button>`:""}${v.builtin?"":` <button data-del="${escA(n)}">Delete</button>`}</td></tr>`).join("");
+  $$("[data-go]").forEach(b=>b.onclick=()=>pzGo(b.dataset.go));
+  $$("[data-teach]").forEach(b=>b.onclick=()=>pzTeachStart(b.dataset.teach));
+  $$("[data-undo]").forEach(b=>b.onclick=async()=>{const r=await api("pose_undo",{name:b.dataset.undo});if(r.error)return msg("#pzMsg","bad",escA(r.error));PZ.poses=r.poses;pzDraw();msg("#pzMsg","ok",`${escA(b.dataset.undo)} is back to its previous values.`)});
+  $$("[data-del]").forEach(b=>b.onclick=async()=>{if(!confirm("Delete the pose "+b.dataset.del+"?"))return;const r=await api("pose_delete",{name:b.dataset.del});if(r.error)return msg("#pzMsg","bad",escA(r.error));PZ.poses=r.poses;pzDraw()});
+}
+async function pzEnsure(box){                 // the follow loop running (it glides upright first), ready for frames
+  const st=await api("link_status");if(st.following&&/Following/.test(st.msg||""))return true;
+  const r=await api("link_start",{limit:40});if(r.error){msg(box,"bad",escA(r.error));return false}
+  msg(box,"info","Gliding upright first…");
+  for(let k=0;k<60;k++){await pzSleep(250);const s2=await api("link_status");if(s2.error){msg(box,"bad",escA(s2.error));return false}if(s2.following&&/Following/.test(s2.msg||""))return true;if(!s2.following&&k>4){msg(box,"bad",escA(s2.msg||"The arm didn't start."));return false}}
+  msg(box,"bad","The arm didn't get ready in 15 s.");return false
+}
+async function pzFrame(q,src,fast,box){const d=await api("follow_frame",{q,source:src,fast:!!fast});pzSafety(d,box);if(d.pos)PZ.q=pzDeg(d.pos)||PZ.q;return d}
+const foldish=q=>q&&q.q3>115&&q.q2<-25;
+function pzStopMotion(){clearInterval(PZ.hold);PZ.hold=null;PZ.anim=null}
+async function pzGo(name,box="#pzMsg"){
+  if(DZ.on)dzStop(false);pzStopMotion();
+  const goal=PZ.poses[name]&&PZ.poses[name].q;if(!goal)return;
+  if(!await pzEnsure(box))return;
+  const r0=await pzFrame(PZ.q||{q1:0,q2:0,q3:0,q4:0},"poses",false,box);if(r0.busy_with)return;
+  let from={...(PZ.q||{q1:0,q2:0,q3:0,q4:0})};
+  const legs=(foldish(goal)||foldish(from))&&name!=="bunny"&&PZ.poses.bunny?[{...PZ.poses.bunny.q,q1:from.q1},goal]:[goal];
+  const tok={};PZ.anim=tok;$("#pzState").textContent="moving to "+name+"…";
+  for(const to of legs){
+    const T=Math.max(0.8,Math.max(...QK.map(k=>Math.abs(to[k]-from[k])))/25);       // about 25°/s at most, eased in and out
+    const t0=performance.now();
+    while(PZ.anim===tok){const u=Math.min(1,(performance.now()-t0)/1000/T),e=u*u*(3-2*u),q={};for(const k of QK)q[k]=from[k]+(to[k]-from[k])*e;
+      const d=await pzFrame(q,"poses",false,box);if(d.busy_with||d.error||!d.following){PZ.anim=null;$("#pzState").textContent="";return}
+      if(u>=1)break;await pzSleep(50)}
+    if(PZ.anim!==tok)return;from={...to};
+  }
+  $("#pzState").textContent=`holding ${name}`;msg(box,"ok",`At ${escA(name)}, holding.`);
+  PZ.hold=setInterval(()=>api("follow_frame",{q:goal,source:"poses"}).then(d=>pzSafety(d,box)),500);   // keep the watchdog fed while it holds
+}
+async function pzTeachStart(name){
+  if(!confirm("Teach mode turns the torque off and the arm goes limp. Hold the arm before you press OK."))return;
+  if(DZ.on)dzStop(false);pzStopMotion();
+  await api("torque",{on:false});
+  PZ.teach=name||"";$("#pzTeach").hidden=false;$("#pzTeachName").textContent=name?`Teaching: ${name}`:"New pose";$("#pzTeachSave").hidden=!name;$("#pzTeachNew").value="";
+  msg("#pzMsg","warn","Torque is off. Pose the arm by hand, then save.");
+}
+async function pzTeachSave(name){
+  if(!name)return msg("#pzMsg","warn","Give the new pose a name.");
+  const st=await api("status");if(st.error)return msg("#pzMsg","bad",escA(st.error));
+  const pos={};for(const i of [1,2,3,4]){const r=st.rows&&(st.rows[i]||st.rows[String(i)]);if(!r)return msg("#pzMsg","bad",`J${i} didn't answer. Check the 12 V and the cables.`);pos[i]=r.pos}
+  const q=pzDeg(pos),r=await api("pose_save",{name,q});
+  if(r.error)return msg("#pzMsg","bad",escA(r.error));
+  PZ.poses=r.poses;pzDraw();$("#pzTeach").hidden=true;PZ.teach=null;
+  msg("#pzMsg","ok",`Saved ${escA(name)}: ${pzFmt(q)}°. Torque is still off. Press Go on any pose to move again. Undo puts back the previous values.`);
+}
+$("#pzNew").onclick=()=>pzTeachStart("");
+$("#pzTeachSave").onclick=()=>pzTeachSave(PZ.teach);
+$("#pzTeachSaveNew").onclick=()=>pzTeachSave($("#pzTeachNew").value.trim().toLowerCase());
+$("#pzTeachCancel").onclick=()=>{$("#pzTeach").hidden=true;PZ.teach=null;msg("#pzMsg","","")};
+$("#pzRelease").onclick=async()=>{if(DZ.on)dzStop(false);pzStopMotion();await api("follow_stop");$("#pzState").textContent="";msg("#pzMsg","info","Gliding upright, then holding. ■ Torque OFF relaxes it.")};
+$("#pzPlay").onclick=async()=>{const n=$("#pzRec").value;if(!n)return;if(DZ.on)dzStop(false);pzStopMotion();
+  const st=await api("link_status");if(st.following){await api("follow_stop");for(let k=0;k<40;k++){await pzSleep(250);if(!(await api("link_status")).following)break}}
+  const d=await api("play",{name:n,limit:40});if(d.error)return msg("#pzRecMsg","bad",escA(d.error));msg("#pzRecMsg","warn",`<b>Keep hands clear.</b> Playing ${escA(n)} (${(+d.seconds).toFixed(1)} s) after a slow move to its start.`)};
+$("#pzStop").onclick=async()=>{await api("job_stop",{});await api("torque",{on:false});msg("#pzRecMsg","info","Stopped. Torque off.")};
+
+// ---------------- dance: beat from the microphone or a set tempo, small moves layered on Bunny ----------------
+const DZ={on:false,ctx:null,stream:null,an:null,data:null,avg:0,last:0,beats:[],n:0,beatT:0,timer:null,turn:0,moves:{hop:true,wiggle:true,turn:true,face:true,grip:true}};
+const DZ_LABEL={hop:"Hops",wiggle:"Butt wiggle",turn:"Base turns",face:"Faces",grip:"Gripper"};
+const DZ_FACES=["happy","love","wink","surprised","happy","curious"];
+function dzMovesDraw(){$("#dzMoves").innerHTML=Object.keys(DZ.moves).map(k=>`<label><input type="checkbox" data-dz="${k}" ${DZ.moves[k]?"checked":""}> ${DZ_LABEL[k]}</label>`).join(" ");
+  $$("[data-dz]").forEach(c=>c.onchange=()=>DZ.moves[c.dataset.dz]=c.checked)}
+async function dzStart(){
+  if(DZ.on)return;pzStopMotion();
+  const base=PZ.poses.bunny&&PZ.poses.bunny.q;if(!base)return msg("#dzMsg","bad","No Bunny pose.");
+  if($("#dzSrc").value=="mic"){
+    try{DZ.stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}
+    catch(e){return msg("#dzMsg","bad","No microphone ("+escA(e.message)+"). Pick Set tempo, or allow the microphone.")}
+    DZ.ctx=new (window.AudioContext||window.webkitAudioContext)();const src=DZ.ctx.createMediaStreamSource(DZ.stream);
+    DZ.an=DZ.ctx.createAnalyser();DZ.an.fftSize=1024;DZ.an.smoothingTimeConstant=0.2;src.connect(DZ.an);DZ.data=new Uint8Array(DZ.an.frequencyBinCount);
+  }
+  // go to Bunny first (through the safety layer like any pose), then dance from there
+  await pzGo("bunny","#dzMsg");if(!PZ.hold)return;pzStopMotion();
+  Object.assign(DZ,{on:true,avg:0,last:0,beats:[],n:0,beatT:-9,turn:0});$("#dzState").textContent="dancing";msg("#dzMsg","ok","Dancing. Stop to end it.");
+  const t0=performance.now();
+  DZ.timer=setInterval(()=>{const now=(performance.now()-t0)/1000;dzListen(now);dzFrame(now,base)},50);
+}
+function dzListen(now){                      // a beat: the bass gets much louder than its recent average
+  if($("#dzSrc").value=="bpm"){const per=60/Math.max(60,Math.min(160,+$("#dzBpm").value||100));if(now-DZ.last>=per){DZ.last=now;dzBeat(now)}return}
+  if(!DZ.an)return;DZ.an.getByteFrequencyData(DZ.data);const binHz=DZ.ctx.sampleRate/DZ.an.fftSize,top=Math.max(2,Math.round(150/binHz));
+  let e=0;for(let i=1;i<=top;i++)e+=DZ.data[i];e/=top;
+  const was=DZ.avg;DZ.avg=DZ.avg*0.9+e*0.1;
+  if(e>40&&e>was*1.35&&now-DZ.last>0.28){DZ.beats.push(now-DZ.last);if(DZ.beats.length>8)DZ.beats.shift();DZ.last=now;dzBeat(now)}
+}
+function dzBeat(now){
+  DZ.n++;DZ.beatT=now;const b=$("#dzBeat");b.style.background="var(--accent)";setTimeout(()=>b.style.background="#ccc",120);
+  if(DZ.moves.turn&&DZ.n%4==1)DZ.turn=DZ.turn>0?-1:1;                  // the base swings to the other side every 4 beats
+  // the head: at most one command per beat, eased by the head itself (so its 5 V isn't pulled by everything at once)
+  if(!(CX.st&&CX.st.connected))return;
+  if(DZ.moves.face&&DZ.n%4==0)api("head_send",{line:"FACE "+DZ_FACES[(DZ.n/4)%DZ_FACES.length]});
+  else if(DZ.moves.grip&&DZ.n%2==1)api("head_send",{line:"EARS "+(DZ.n%4==1?12:2)});
+  const per=DZ.beats.length?DZ.beats.slice().sort((a,b)=>a-b)[DZ.beats.length>>1]:0;
+  $("#dzState").textContent=per>0.25&&per<1.2?`dancing · about ${Math.round(60/per)} BPM`:"dancing";
+}
+function dzFrame(now,base){
+  const k=+$("#dzSize").value||1,u=(now-DZ.beatT)/0.32,p=u>=0&&u<1?Math.sin(Math.PI*u):0,side=DZ.n%2?1:-1;
+  const q={...base};
+  if(DZ.moves.hop){q.q3-=9*k*p;q.q2+=4*k*p}                               // a little pop up on the beat
+  if(DZ.moves.wiggle){q.q2+=side*4*k*p}                                   // the "butt": shoulder leans one way, then the other
+  q.q4=base.q4-((q.q2-base.q2)+(q.q3-base.q3));                         // the head stays level through hops and wiggles
+  if(DZ.moves.turn){DZ.tq=(DZ.tq||0)+((DZ.turn*14*k)-(DZ.tq||0))*0.08;q.q1=base.q1+DZ.tq}   // eased swing at the base
+  api("follow_frame",{q,source:"dance",fast:true}).then(d=>{pzSafety(d,"#dzMsg");if(d.busy_with||d.error||d.following===false)dzStop(false)});
+}
+function dzStop(home=true){
+  clearInterval(DZ.timer);DZ.timer=null;DZ.on=false;DZ.tq=0;
+  if(DZ.stream){DZ.stream.getTracks().forEach(t=>t.stop());DZ.stream=null}if(DZ.ctx){DZ.ctx.close();DZ.ctx=null;DZ.an=null}
+  $("#dzState").textContent="";if(home){pzGo("bunny","#dzMsg");if(CX.st&&CX.st.connected)api("head_send",{line:"CENTER"})}
+}
+$("#dzGo").onclick=dzStart;$("#dzStop").onclick=()=>dzStop(true);
+setInterval(async()=>{if($("#posesMode").style.display!="block")return;try{const s=await api("link_status");
+  $("#blState").textContent=s.source=="blender"&&s.age<1.5?"Blender is driving the arm.":s.following?`The ${s.source||"follow tab"} is driving the arm.`:"Nothing is driving the arm."}catch(e){}},1500);
 </script></body></html>"""
 
 

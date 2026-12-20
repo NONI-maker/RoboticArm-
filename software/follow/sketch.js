@@ -712,6 +712,15 @@ async function armPort() {                                   // the arm's USB ad
   return ARM.port;
 }
 
+async function loadPoses() {            // poses taught in Arm Doctor's Poses tab replace the built-in ones here too (Fold, Bunny…)
+  try {
+    const d = await api('poses'), P = d.poses || {};
+    for (const [name, target] of [['upright', UPRIGHT], ['bunny', BUNNY], ['nap', NAP]])
+      if (P[name] && P[name].q) Object.assign(target, P[name].q);
+    for (const name of Object.keys(DEMO_POSES)) if (P[name] && P[name].q) Object.assign(DEMO_POSES[name], P[name].q);
+  } catch (e) { }
+}
+
 async function loadSigns() {
   try {
     const d = await api('follow_settings');
@@ -1295,7 +1304,7 @@ function armControls() {
     render();
   };
   render(); DIR.refresh();
-  loadSigns();
+  loadSigns(); loadPoses();
 }
 
 function dirFail(row, text) { row.msg.html(text); row.busy = false; }
