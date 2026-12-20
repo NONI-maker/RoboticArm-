@@ -8,6 +8,7 @@ if [ ! -x ".venv/bin/python" ]; then
   python3 -m venv .venv || { echo "Couldn't find python3."; read -n1; exit 1; }
   ".venv/bin/python" -m pip install -r requirements.txt || { echo "Install failed (no internet?)."; read -n1; exit 1; }
 fi
+".venv/bin/python" -c "import bleak" 2>/dev/null || ".venv/bin/python" -m pip install bleak   # Bluetooth for the head, once
 echo "Serial ports on this Mac:"
 ".venv/bin/python" -m serial.tools.list_ports -v
 echo

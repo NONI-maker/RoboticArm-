@@ -619,6 +619,26 @@ def act_follow_stop(q):
     return {"ok": True}
 
 
+# ---------------------------------------------------------------- the head: Arm Doctor holds its one Bluetooth link (head_link.py)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # head_link.py sits next to this file
+import head_link
+
+
+def act_head_status(q):
+    return head_link.get(DEMO).status()
+
+
+def act_head_send(q):
+    """One line for the head. expect: wait for the answer that starts with it. hold: s the camera's lines wait (a manual test)."""
+    exp = q.get("expect")
+    return head_link.get(DEMO).send(q.get("line", ""), expect=str(exp) if exp else None,
+                                    timeout=min(5.0, float(q.get("timeout", 1.5))), hold=min(30.0, float(q.get("hold", 0))))
+
+
+def act_head_reconnect(q):
+    return head_link.get(DEMO).reconnect()
+
+
 def act_follow_settings(q):
     s = load_follow_settings()
     if isinstance(q.get("sign"), dict):
@@ -631,6 +651,7 @@ def act_follow_settings(q):
     return {"sign": s["sign"], "limits": {str(k): v for k, v in lim.items()}, "front": follow_zero(s)[1]}
 
 
+ACTIONS_JOBS.update({"head_status": act_head_status, "head_send": act_head_send, "head_reconnect": act_head_reconnect})
 ACTIONS_JOBS.update({"follow_start": act_follow_start, "follow_frame": act_follow_frame,
                      "follow_stop": act_follow_stop, "follow_settings": act_follow_settings})
 
@@ -760,7 +781,7 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
 <header>
   <h1>🐰 Bunny Arm</h1><span class="tabs"><button data-mode="build" class="on">Build</button><button data-mode="check">Check</button><button data-mode="move">Move</button></span>
   <label>Port <select id="port"></select></label><button id="refreshPorts" style="background:#2b2a27;color:#fff;border-color:#555">↻</button>
-  <span id="conn" class="pill">not checked</span>
+  <span id="conn" class="pill">not checked</span><span id="hdPill" class="pill" title="The head's Bluetooth link, held by Arm Doctor">head …</span>
   <a href="/model" target="_blank" style="color:#fff;text-decoration:none;border:1px solid #555;border-radius:8px;padding:6px 12px">3D model ↗</a>
   <a href="/follow/" target="_blank" style="color:#fff;text-decoration:none;border:1px solid #555;border-radius:8px;padding:6px 12px">Follow ↗</a><span class="sp"></span>
   <button id="lockAll" title="Locks every joint where it is now (40% torque)" style="background:#2b2a27;color:#fff;border-color:#555">🔒 Lock all</button><button class="danger" id="estop" title="Turns torque off on J1-J4">■ Torque OFF</button>
@@ -779,8 +800,8 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
 </section>
 <section id="headRange">
   <h2>Head safe range</h2>
-  <p class="lead">J5 (head roll) and the ears are small servos that can't report where they are, so you step them with the buttons instead of moving them by hand. Find both ends and the middle, then Save: the head keeps the range (even after power-off) and never goes past it. Close the Follow page first: the head takes one Bluetooth connection at a time.</p>
-  <div class="row"><button class="pri" id="hdConnect">Connect head (Bluetooth)</button><span id="hdStat" class="res">not connected</span></div>
+  <p class="lead">J5 (head roll) and the ears are small servos that can't report where they are, so you step them with the buttons instead of moving them by hand. Find both ends and the middle, then Save: the head keeps the range (even after power-off) and never goes past it. Arm Doctor connects to the head by itself, and the Follow page can stay open: its camera leaves the head alone for a few seconds after each step.</p>
+  <div class="row"><span class="res">Head:</span><span id="hdStat" class="res">looking for BunnyHead…</span><button id="hdConnect" title="Drops the head's Bluetooth link and connects again">Reconnect</button></div>
   <table><thead><tr><th>Joint</th><th style="width:34%">Servo (0 … 180°)</th><th>Now</th><th>Step</th><th>Set</th><th>Saved</th></tr></thead><tbody id="hdRows"></tbody></table>
   <div class="row"><button class="pri" id="hdSave" disabled>Save head range</button><button id="hdTest" disabled>Test: end, straight, other end</button><button id="hdCancel" disabled>Cancel (back to saved)</button></div>
   <div id="hdMsg"></div>
@@ -1143,65 +1164,36 @@ bload();bdraw();files();
 go(0);drawHand();drawMoves();load();ports();if(DEMO)conn("ok","DEMO · fake servos");
 try{setMode(localStorage.getItem("bunnymode")||"build")}catch(e){setMode("build")}
 
-// ================= HEAD SAFE RANGE (J5 roll + ears, over Bluetooth) =================
+// ================= HEAD SAFE RANGE (J5 roll + ears) =================
+// Arm Doctor holds the head's one Bluetooth link (head_link.py): this page never connects anything, it only asks Arm Doctor.
 // The head's servos give no feedback: you step them with SERVO commands, mark the ends, and RANGE saves them on the head.
-const HD={dev:null,rx:null,want:false,opening:false,busy:false,buf:"",saved:null,now:{roll:null,ears:null},set:{roll:{},ears:{}},wait:null};
-const HD_NUS="6e400001-b5a3-f393-e0a9-e50e24dcca9e",HD_RX="6e400002-b5a3-f393-e0a9-e50e24dcca9e",HD_TX="6e400003-b5a3-f393-e0a9-e50e24dcca9e";
+const HD={on:false,saved:null,now:{roll:null,ears:null},set:{roll:{},ears:{}},polling:false};
 const HD_J={roll:{name:"J5 head roll",marks:[["min","One end"],["zero","Straight"],["max","Other end"]]},ears:{name:"Ears",marks:[["zero","Closed"],["max","Widest"]]}};
+const HD_HOLD=8;                             // s the Follow page's camera lines wait after each step, so they don't fight your test
 function hdStat(t){$("#hdStat").textContent=t}
-async function hdConnect(){
-  if(!navigator.bluetooth){msg("#hdMsg","bad","No Bluetooth in this browser. Open this page in Chrome.");return}
-  let dev;
-  try{dev=await navigator.bluetooth.requestDevice({filters:[{name:"BunnyHead"}],optionalServices:[HD_NUS]})}
-  catch(e){if(!/cancel/i.test(e.message))msg("#hdMsg","bad","Couldn't find the head: "+e.message);return}
-  HD.dev=dev;HD.want=true;
-  if(!dev._hd){dev._hd=true;dev.addEventListener("gattserverdisconnected",()=>{if(HD.dev!==dev)return;HD.rx=null;hdButtons();
-    if(HD.want){hdStat("link dropped, reconnecting…");setTimeout(()=>hdOpen(false),1000)}})}
-  await hdOpen(true);
+function hdShow(d){                          // Arm Doctor's head status, on this tab and in the top bar
+  const was=HD.on;HD.on=!!d.connected;
+  const t=HD.on?`connected (Bluetooth)${d.boot?" · last start: "+d.boot:""}${d.drops?" · dropped "+d.drops+"×":""}`:(d.head_error||"looking for BunnyHead…");
+  hdStat(t);const p=$("#hdPill");if(p){p.className="pill "+(HD.on?"ok":d.head=="no-bleak"?"bad":"");p.textContent=HD.on?"head ✓":"head …";p.title=t}
+  if(HD.on&&!was&&!HD.saved)hdRead();
+  if(HD.on!==was)drawHead();
 }
-async function hdOpen(first){               // Windows often drops the first try: up to 4 tries, then every 2 s while the page wants the head
-  const dev=HD.dev;if(!dev||HD.opening||HD.rx)return;HD.opening=true;
-  let err="";
-  for(let i=0;i<4&&HD.dev===dev;i++){
-    hdStat(i?`connecting… (try ${i+1})`:"connecting…");
-    try{
-      const srv=dev.gatt.connected?dev.gatt:await dev.gatt.connect();
-      await new Promise(r=>setTimeout(r,300));                                   // let Windows finish the link before asking for services
-      const svc=await srv.getPrimaryService(HD_NUS);
-      const rx=await svc.getCharacteristic(HD_RX),tx=await svc.getCharacteristic(HD_TX);
-      await tx.startNotifications();
-      if(!tx._hd){tx._hd=true;tx.addEventListener("characteristicvaluechanged",e=>hdHear(new TextDecoder().decode(e.target.value)))}
-      HD.rx=rx;HD.busy=false;HD.buf="";err="";break;
-    }catch(e){err=e.message;try{dev.gatt.disconnect()}catch(_){}await new Promise(r=>setTimeout(r,700))}
-  }
-  HD.opening=false;
-  if(HD.rx){hdStat("connected");msg("#hdMsg","","");if(first||!HD.saved)await hdRead();else drawHead()}
-  else{hdStat("not connected");
-    msg("#hdMsg","bad","Couldn't connect: "+err+"<br>Open Windows Settings → Bluetooth &amp; devices: if BunnyHead is listed, Remove it (Chrome connects without pairing). Close the Follow page and any phone app, then press Connect again.");
-    if(HD.want&&!first)setTimeout(()=>hdOpen(false),2000)}
-  hdButtons();
-}
-function hdHear(t){HD.buf+=t;let i;while((i=HD.buf.indexOf("\n"))>=0){const l=HD.buf.slice(0,i).trim();HD.buf=HD.buf.slice(i+1);if(!l)continue;
-  if(l.startsWith("range ")){const v=l.split(/\s+/);HD.saved={roll:{min:+v[2],zero:+v[3],max:+v[4]},ears:{zero:+v[6],max:+v[7]}}}
-  if(l.startsWith("err"))msg("#hdMsg","bad","The head said: "+l);
-  if(HD.wait&&l.startsWith(HD.wait.p)){const w=HD.wait;HD.wait=null;w.res(l)}}
-  if(HD.buf.length>300)HD.buf=""}
+async function hdPoll(){if(HD.polling)return;HD.polling=true;try{hdShow(await api("head_status"))}catch(e){hdStat("Arm Doctor isn't answering")}finally{HD.polling=false}}
+async function hdConnect(){hdStat("reconnecting…");try{hdShow(await api("head_reconnect"))}catch(e){}}
 async function hdSend(line,expect){
-  if(!HD.rx)return null;
-  while(HD.busy)await new Promise(r=>setTimeout(r,20));
-  HD.busy=true;
-  const got=expect?new Promise(res=>{HD.wait={p:expect,res};setTimeout(()=>{if(HD.wait&&HD.wait.res===res){HD.wait=null;res(null)}},1500)}):null;
-  try{const b=new TextEncoder().encode(line+"\n");for(let i=0;i<b.length;i+=20){const part=b.slice(i,i+20);if(HD.rx.writeValueWithoutResponse)await HD.rx.writeValueWithoutResponse(part);else await HD.rx.writeValue(part)}}
-  catch(e){msg("#hdMsg","bad","Send failed: "+e.message)}
-  finally{HD.busy=false}
-  return got?await got:null;
+  if(!HD.on)return null;
+  try{const d=await api("head_send",{line,expect,hold:HD_HOLD});hdShow(d);
+    if(d.reply&&d.reply.startsWith("range ")){const v=d.reply.split(/\s+/);HD.saved={roll:{min:+v[2],zero:+v[3],max:+v[4]},ears:{zero:+v[6],max:+v[7]}}}
+    if(d.reply&&d.reply.startsWith("err"))msg("#hdMsg","bad","The head said: "+d.reply);
+    if(!expect)return null;
+    return d.reply&&!d.reply.startsWith("err")?d.reply:null}
+  catch(e){msg("#hdMsg","bad","Send failed: "+e.message);return null}
 }
 async function hdRead(){
   const r=await hdSend("RANGE","range");
   if(!r){msg("#hdMsg","warn","The head didn't answer RANGE. Its code is older than this page: upload the latest BunnyHead.ino from the repo once (firmware/head/BunnyHead), then connect again.");return}
   HD.set={roll:{...HD.saved.roll},ears:{...HD.saved.ears}};
   HD.now={roll:HD.saved.roll.zero,ears:HD.saved.ears.zero};
-  await hdSend("CENTER","ok");
   drawHead();
 }
 async function hdStep(k,d){
@@ -1226,14 +1218,14 @@ function drawHead(){
     const mk=J5.marks.map(([m])=>s[m]!=null?`<span class="mk ${m=="zero"?"z":""}" style="left:${pctA(s[m])}"></span>`:"").join("");
     const nw=now!=null?`<span class="now" style="left:${pctA(now)}"></span>`:"";
     const savedTxt=!sv?"–":k=="roll"?`${sv.min}° · ${sv.zero}° · ${sv.max}°`:`${sv.zero}° → ${sv.max}°`;
-    const steps=[-10,-2,2,10].map(d=>`<button data-hs="${k}" data-d="${d}" ${HD.rx?"":"disabled"}>${d<0?"◀ "+(-d):d+" ▶"}</button>`).join(" ");
-    const marks=J5.marks.map(([m,label])=>`<button data-hm="${k}" data-m="${m}" ${HD.rx?"":"disabled"}>${label}${s[m]!=null?": "+s[m]+"°":""}</button>`).join(" ");
+    const steps=[-10,-2,2,10].map(d=>`<button data-hs="${k}" data-d="${d}" ${HD.on?"":"disabled"}>${d<0?"◀ "+(-d):d+" ▶"}</button>`).join(" ");
+    const marks=J5.marks.map(([m,label])=>`<button data-hm="${k}" data-m="${m}" ${HD.on?"":"disabled"}>${label}${s[m]!=null?": "+s[m]+"°":""}</button>`).join(" ");
     return `<tr><td>${J5.name}</td><td><div class="bar">${rng}${mk}${nw}</div></td><td>${now!=null?now+"°":"–"}</td><td style="white-space:nowrap">${steps}</td><td>${marks}</td><td>${savedTxt}</td></tr>`}).join("");
   $$("[data-hs]").forEach(b=>b.onclick=()=>hdStep(b.dataset.hs,+b.dataset.d));
   $$("[data-hm]").forEach(b=>b.onclick=()=>hdMark(b.dataset.hm,b.dataset.m));
   hdButtons();
 }
-function hdButtons(){const on=!!HD.rx&&!!HD.saved;$("#hdSave").disabled=!on;$("#hdTest").disabled=!on;$("#hdCancel").disabled=!on;$("#hdConnect").textContent=HD.rx?"Reconnect head":"Connect head (Bluetooth)"}
+function hdButtons(){const on=HD.on&&!!HD.saved;$("#hdSave").disabled=!on;$("#hdTest").disabled=!on;$("#hdCancel").disabled=!on}
 async function hdSave(){
   const bad=hdValid();if(bad){msg("#hdMsg","warn",bad);return}
   const r=HD.set.roll,e=HD.set.ears;
@@ -1251,7 +1243,7 @@ async function hdTest(){
 }
 async function hdCancel(){HD.set={roll:{...HD.saved.roll},ears:{...HD.saved.ears}};HD.now={roll:HD.saved.roll.zero,ears:HD.saved.ears.zero};await hdSend("CENTER","ok");drawHead();msg("#hdMsg","","")}
 $("#hdConnect").onclick=hdConnect;$("#hdSave").onclick=hdSave;$("#hdTest").onclick=hdTest;$("#hdCancel").onclick=hdCancel;
-drawHead();
+drawHead();hdPoll();setInterval(hdPoll,1500);
 </script></body></html>"""
 
 
@@ -1260,6 +1252,9 @@ def main():
     url = f"http://{HOST}:{PORT_HTTP}/"
     print(f"Arm Doctor running at {url}" + ("  (DEMO: fake servos)" if DEMO else ""))
     print("Keep this window open. Close it (or Ctrl+C) when you're done.")
+    h = head_link.get(DEMO)                         # starts looking for the head now, so it's connected before any page opens
+    if h.state == "no-bleak": print("Head: " + h.error)
+    else: print("Head: Arm Doctor connects to BunnyHead over Bluetooth by itself. No page needs to connect it.")
     try: webbrowser.open(url)
     except Exception: pass
     try: srv.serve_forever()

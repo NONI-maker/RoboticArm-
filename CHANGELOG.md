@@ -2,6 +2,15 @@
 
 Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 
+## One link to the head (branch `experiments`, December 2026)
+
+- Arm Doctor now holds the head's Bluetooth link itself (`software/head_link.py`, Python `bleak`). It finds BunnyHead when it starts, pings it every 2 s, and connects again by itself when the link drops or the head goes quiet for 7 s (for example after a brownout restart).
+- The Follow page and the Move tab no longer connect the head. They send their lines to Arm Doctor (`/api/head_status`, `/api/head_send`, `/api/head_reconnect`), so both can be open at once and a page reload changes nothing. The head's button only asks Arm Doctor to connect again.
+- Arm Doctor's top bar shows a **head** pill next to the arm's. The Move tab's head line shows the head's last start reason (`brownout` = the servos pulled its power down) and how often the link dropped.
+- A step in Head safe range holds the Follow page's camera lines for 8 s, so the two pages don't fight over the ears.
+- The Follow page opened on its own (without Arm Doctor) still connects the head with Web Bluetooth, as before.
+- `ARM_DOCTOR.bat` / `.command` install `bleak` once if the `.venv` doesn't have it. No change to the head firmware.
+
 ## Head safe range (December 2026)
 
 - Arm Doctor → Move → **Head safe range**: J5 (head roll) and the ears over Bluetooth. Step each servo to its ends and straight / closed, Save; the head keeps the range in flash.

@@ -1,2 +1,3 @@
 feetech-servo-sdk
 pyserial
+bleak

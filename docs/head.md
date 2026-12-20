@@ -57,7 +57,7 @@ Pins: screen SCL D8, SDA D10, RES D3, DC D0, CS D1; ear servo D4; roll servo D5.
 
 ### How the camera drives it
 
-The head has no cable to the laptop: USB-C is for flashing only, and the arm's only USB-C cable goes to the base. The Follow page in Chrome talks to it over **Bluetooth LE** (Web Bluetooth): click **Connect head** and pick **BunnyHead**. About 15 times a second the page sends one line:
+The head has no cable to the laptop: USB-C is for flashing only, and the arm's only USB-C cable goes to the base. **Arm Doctor holds the head's one Bluetooth LE link** (`software/head_link.py`): it finds BunnyHead when it starts, pings it every 2 s, and connects again by itself if the link drops or the head goes quiet for 7 s. The Follow page and the Move tab send their lines to Arm Doctor, so neither connects anything and a reload changes nothing. About 15 times a second the Follow page sends one line:
 
 ```
 E <mood> <gx> <gy>        e.g.  E happy 0.12 -0.30
@@ -109,11 +109,13 @@ Incoming lines go through a queue to the main loop, so Bluetooth never runs a co
 | `RANGE ROLL <end> <straight> <end>` / `RANGE EARS <closed> <widest>` / `RANGE RESET` | save the safe range on the head (kept through power-offs) |
 | `E <mood> <gx> <gy>` | the Follow page's line (above) |
 
+If the head won't connect: power it from the arm (12 V on), close any phone app that holds it, and if Windows Settings → Bluetooth & devices lists BunnyHead, remove it there (Arm Doctor connects without pairing). The Move tab's head line shows why the head last started; `brownout` means the servos pulled its power down.
+
 ### Head safe range (J5 and the ears)
 
-Arm Doctor → Move → **Head safe range**, in Chrome, with the Follow page closed (one Bluetooth connection at a time):
+Arm Doctor → Move → **Head safe range**. The Follow page can stay open: each step holds its camera lines for 8 s.
 
-1. Connect head (Bluetooth), pick BunnyHead.
+1. Wait for the head line to say connected (Arm Doctor connects it by itself; Reconnect if it doesn't).
 2. J5: step it (◀ 10 / ◀ 2 / 2 ▶ / 10 ▶) to one end and press **One end**, to the other end and press **Other end**, to straight and press **Straight**. Stop before the head lead pulls or anything touches.
 3. Ears: step to closed and press **Closed**, to the widest safe spread and press **Widest**.
 4. **Save head range**. The head keeps it in its flash and never goes past it; **Test** runs end, straight, other end, then the ears.

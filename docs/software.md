@@ -26,7 +26,9 @@ Opens http://127.0.0.1:8765 with three tabs:
 
 - **Build:** every assembly step with the laptop buttons for it (scan, set ID, centre, status). The Print step lists every file in `hardware/stl/` for download.
 - **Check:** servo health check (bus scan, readings, hand check, move check, report).
-- **Move:** measure the safe range, record and play back moves. **Head safe range**: J5 and the ears over Bluetooth (step to each end, Save; the head stores it). See [head.md](head.md).
+- **Move:** measure the safe range, record and play back moves. **Head safe range**: J5 and the ears (step to each end, Save; the head stores it). See [head.md](head.md).
+
+**The head:** Arm Doctor holds the head's Bluetooth link (`head_link.py`). It connects to BunnyHead by itself when it starts and reconnects when the link drops; the **head** pill in the top bar shows it. No page connects the head. Needs the `bleak` package, which `ARM_DOCTOR.bat` installs the first time.
 
 The 3D model button opens `hardware/viewer/vb11.html`. The app finds `hardware/` through the relative path `../hardware`, so keep the repo layout.
 
@@ -79,7 +81,7 @@ The controls under the video, top to bottom: Start following / Play demo / Stop 
 | Direction check (Setup and testing) | Per joint: moves to 2048, then 2200 (about 13°); you click which way it went. |
 | Hand signs | Modes 1–4, any hand. Thumbs-up: happy move, about 1.2 s (base wiggles ±10° twice while the head nods). Middle finger: angry move (head back 20° and a short shake for 1.2 s, then turned 25° away, head down, while the mood lasts). |
 | Keys | c calibrate the camera, m mirror, w pretend wave, 1 / 2 pretend thumbs-up / middle finger, h (mode 4) your hand's distance now is the middle. |
-| Connect head (top row) | The head over Bluetooth: Chrome lists the heads it can see, pick BunnyHead. About 15 times a second the page sends the mood and where the eyes should look (see [head.md](head.md)), whether or not the arm is following. If the link drops while the page is open, it reconnects by itself every 2 s; after a reload, click again. |
+| Head (top row) | Arm Doctor holds the head's link, so there's nothing to connect: the button shows "Head connected ✓" and a click asks Arm Doctor to connect again. About 15 times a second the page sends the mood and where the eyes should look (see [head.md](head.md)) to Arm Doctor, which passes them on, whether or not the arm is following. Opened without Arm Doctor, the page connects the head with Web Bluetooth instead (Chrome lists the heads it can see, pick BunnyHead). |
 | Head (Setup and testing) | The head's status, Flip eyes left/right and up/down (saved in the browser), test buttons (Happy, Surprised, Sleepy, Centre) and an ear check (Ears 0 / 5 / 10 / 15). A test pauses the camera's lines for 6 s. |
 | React to poses (options of modes 1–3) | Turns pose reactions on or off (off at first, saved in the browser). See **Pose reactions** below. |
 | Poses (Setup and testing) | Arm pose: Reach (its right / its left), Hide, Mantis facing you, Stretch up. Each moves to one reaction pose and holds it, like Pose check. Also shows the numbers the recogniser sees, for tuning. |

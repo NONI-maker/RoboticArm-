@@ -18,7 +18,7 @@ Laptop ──USB-C──► Waveshare Bus Servo Adapter (A) ◄── 12 V 5 A b
 ```
 
 - One 12 V supply powers everything. The bus only answers with 12 V plugged in.
-- The XIAO talks to the laptop over **Wi-Fi**. No data wire runs down the arm; USB-C on the head is for flashing only.
+- The head (XIAO ESP32-C5 on the build) talks to the laptop over **Bluetooth LE**, held by Arm Doctor (`software/head_link.py`). No data wire runs down the arm; USB-C on the head is for flashing only.
 - The J5 roll servo is powered from the LM2596; its signal comes from the XIAO through the head lead.
 
 ![Bus adapter connectors](images/bus_adapter_connectors.png)

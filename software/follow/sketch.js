@@ -1134,7 +1134,7 @@ function armControls() {
   DEMO.ui.btn = btn('✦ Play demo', bar, demoButton, 'demo');
   btn('Stop (back to facing you)', bar, stopFollow);
   btn('■ Torque OFF (space)', bar, torqueOff, 'stop');
-  HEAD.ui.btn = btn('Connect head (Bluetooth)', bar, connectHead, 'head');
+  HEAD.ui.btn = btn('Head: connecting…', bar, connectHead, 'head');   // Arm Doctor connects the head; the button only asks it to try again
 
   // 2. mode: five cards in three groups, then the settings for the chosen mode
   const box = el('section', 'box');
@@ -1382,13 +1382,18 @@ async function readLoop(p) {
 // =====================================================================
 //  the head (BunnyHead) over Bluetooth: the eyes look at what the arm follows, the face and ears follow the mood
 // =====================================================================
-async function connectHead() {          // the button: Chrome lists the heads it can see, you pick BunnyHead
+// From Arm Doctor (SERVER): Arm Doctor holds the head's one Bluetooth link (software/head_link.py). This page never connects
+// anything: it sends its lines to Arm Doctor, so a reload or a second page changes nothing. Opened on its own (no Arm Doctor),
+// the page still connects the head itself with Web Bluetooth, as before.
+async function connectHead() {          // the button: with Arm Doctor, "connect again"; alone, Chrome lists the heads it can see
+  if (SERVER) { HEAD.err = ''; try { headFromServer(await api('head_reconnect')); } catch (e) { HEAD.err = "Arm Doctor isn't answering"; } return; }
   if (!navigator.bluetooth) { HEAD.err = 'No Web Bluetooth here: open this in Chrome'; return; }
   try { headUse(await navigator.bluetooth.requestDevice({ filters: [{ name: HEAD_NAME }], optionalServices: [NUS] })); }
   catch (e) { HEAD.err = /cancel/i.test(e.message) ? '' : e.message; }
 }
 
 async function headAuto() {            // after a reload: a head Chrome already let this page use, if Chrome allows that
+  if (SERVER) { HEAD.dev = 'arm-doctor'; HEAD.want = true; return; }   // Arm Doctor has the head: nothing to connect here
   try {
     if (!navigator.bluetooth || !navigator.bluetooth.getDevices) return;
     const d = (await navigator.bluetooth.getDevices()).find(d => d.name === HEAD_NAME);
@@ -1429,7 +1434,23 @@ function headHear(text) {              // the head's answers ("pong ...", "ok ..
   if (HEAD.buf.length > 300) HEAD.buf = '';
 }
 
+function headFromServer(d) {           // Arm Doctor's answer: is the head connected, and its last answer
+  if (!d || d.head === undefined) return;
+  HEAD.on = !!d.connected; HEAD.opening = d.head === 'connecting';
+  HEAD.err = d.connected ? '' : (d.head_error || '');
+  if (d.reply && d.reply_age !== null && d.reply_age !== undefined) { HEAD.reply = d.reply; HEAD.replyT = clock() - d.reply_age; }
+  HEAD.polled = clock();
+}
+
+async function headServer(name, body) { // one call to Arm Doctor about the head, never two at once
+  HEAD.busy = true;
+  try { headFromServer(await api(name, body)); }
+  catch (e) { HEAD.on = false; HEAD.err = "Arm Doctor isn't answering"; }
+  finally { HEAD.busy = false; }
+}
+
 async function headWrite(line) {       // one line, in 20-byte pieces (fits any Bluetooth connection), never two at once
+  if (SERVER) { if (HEAD.on && !HEAD.busy) await headServer('head_send', { line }); return; }
   if (!HEAD.on || !HEAD.rx || HEAD.busy) return;
   HEAD.busy = true;
   const rx = HEAD.rx;
@@ -1449,11 +1470,15 @@ function headCmd(line) {               // a test button: the camera lets go of t
 
 function headTick(now) {
   if (!HEAD.dev) return;
-  if (!HEAD.on) { if (HEAD.want && !HEAD.opening && now - HEAD.retryT > 2) headOpen(); headUi(now); return; }   // dropped: try again every 2 s
+  if (SERVER && !HEAD.busy && (!HEAD.on || now - (HEAD.polled || -9) > 1)) {   // Arm Doctor's head status: often while it's looking, else once a second
+    if (now - (HEAD.polled || -9) > (HEAD.on ? 1 : 0.7)) { HEAD.polled = now; headServer('head_status', {}); }
+    headUi(now); if (!HEAD.on) return;
+  }
+  if (!HEAD.on) { if (!SERVER && HEAD.want && !HEAD.opening && now - HEAD.retryT > 2) headOpen(); headUi(now); return; }   // dropped: try again every 2 s
   headUi(now);
   if (HEAD.busy) return;
   if (HEAD.queue.length) { headWrite(HEAD.queue.shift()); return; }
-  if (now - HEAD.pingT > 2) { HEAD.pingT = now; headWrite('PING'); return; }
+  if (!SERVER && now - HEAD.pingT > 2) { HEAD.pingT = now; headWrite('PING'); return; }   // with Arm Doctor, it pings the head itself
   if (demoHead()) { if (DEMO.out.length) headWrite(DEMO.out.shift()); return; }   // the demo has the head: its lines instead of the camera's
   if (now < HEAD.pauseUntil || now - HEAD.last < 0.9 / HEAD_HZ) return;
   HEAD.last = now;
@@ -1480,6 +1505,7 @@ function headGaze(now) {               // where the head's eyes should look (-1.
 }
 
 function headStatus(now) {
+  if (SERVER && !HEAD.on) return `head: Arm Doctor is ${HEAD.opening ? 'connecting to' : 'looking for'} ${HEAD_NAME}…` + (HEAD.err ? '  (' + HEAD.err + ')' : '');
   if (!HEAD.dev) return HEAD.err ? 'head: ' + HEAD.err : 'head: not connected. Click "Connect head" at the top';
   if (!HEAD.on) return `head: ${HEAD.opening ? 'connecting' : 'reconnecting'} to ${HEAD_NAME}…` + (HEAD.err ? '  (' + HEAD.err + ')' : '');
   const quiet = now - HEAD.replyT > 5 ? '   (no answer for a while)' : '';
@@ -1492,7 +1518,8 @@ function headStatus(now) {
 function headUi(now) {                 // the button and the Setup row, a few times a second
   if (!HEAD.ui.btn || now - (HEAD.ui.t || 0) < 0.3) return;
   HEAD.ui.t = now;
-  const label = HEAD.on ? 'Head connected ✓' : HEAD.dev ? 'Head: reconnecting…' : 'Connect head (Bluetooth)';
+  const label = SERVER ? (HEAD.on ? 'Head connected ✓' : 'Head: connecting… (click to retry)')
+    : HEAD.on ? 'Head connected ✓' : HEAD.dev ? 'Head: reconnecting…' : 'Connect head (Bluetooth)';
   if (HEAD.ui.btn.html() !== label) HEAD.ui.btn.html(label);
   HEAD.ui.btn.elt.classList.toggle('on', HEAD.on);
   if (HEAD.ui.status) HEAD.ui.status.html(headStatus(now).replace(/^head: /, ''));

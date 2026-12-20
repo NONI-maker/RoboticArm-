@@ -15,7 +15,8 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 - [x] Head firmware (`firmware/head/BunnyHead/`): screen, ear servo, roll servo; the camera drives it over Bluetooth from the Follow page. See [head.md](head.md).
 - [ ] Head safe range on the real head (Arm Doctor → Move → Head safe range): J5 ends and straight, ears closed and widest. Then the mood-driven ears on the arm.
 - [ ] Head restarts (`started by: power-on`) when a servo moves fast with only USB powering the head: test with the arm's 12 V on; consider slower step moves in Head safe range.
-- [ ] After a page reload, Chrome needs a click on Connect head again (it can't reconnect by itself unless its Web Bluetooth "new permissions backend" is on).
+- [x] ~~After a page reload, Chrome needs a click on Connect head again.~~ Arm Doctor now holds the head's link (`head_link.py`); pages don't connect it. Test on the real head: pull from `experiments`.
+- [ ] Head on the servo bus (no radio): the head ESP32 listens on the bus data line. Only `head_link.py` would change.
 - [ ] Decide the XIAO pin map and add it to [wiring.md](wiring.md).
 
 ## Person following
