@@ -33,6 +33,13 @@ Pick something, open an issue for it (or comment on the existing one), and say y
 - [ ] The 3D model's Fold (head bent down 60°) pushes the real head into the arm. The Follow page's Fold keeps the wrist at 0°; the model's Fold and its collision check should be updated to match.
 - [ ] Upload the head firmware with `EMOTE … still` before playing the demo with the head (older firmware answers "err unknown emote" and the emotes' faces don't play; the `FACE` lines still do).
 
+## Blender bridge
+
+- [ ] **J5 roll in the model's Bunny and Fold is 90°, the head's default safe range is ±60°.** The rig shows them at 60° until a wider range is saved on the head (Arm Doctor → Move → Head safe range, then Update limits in Blender). Check on the real head which roll angle is straight, and whether 90° is reachable without the head lead pulling.
+- [ ] **Calibration steps for J2–J4 are close to each servo's whole turn** (J3 220–3717 would fold it 160° backwards). The envelope in `software/safety_limits.py` (J1 ±90°, J2 −90…80°, J3 0…155°, J4 ±80°) holds them now. Re-run Safe range on the assembled arm so the file itself is right, then check the envelope against it.
+- [ ] `recordings/test.csv` goes well past the envelope on every joint (it looks like a sweep with the servos out of the arm). It still plays, held at the safe range; don't use it as a demo.
+- [ ] Nothing in the Blender bridge has run on the real arm or in Blender's window yet: built and tested in Blender 5.3 headless (the `bpy` module) against Arm Doctor's fake servos and fake head.
+
 ## Simulation (idea)
 
 - [ ] URDF of Vb11 from the 3D model (joint axes and link lengths are in [design-notes.md](design-notes.md)), then Isaac Sim or another simulator.

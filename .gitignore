@@ -8,3 +8,6 @@ Thumbs.db
 # Arm Doctor, per laptop
 software/head_settings.json
 software/.window/
+
+# Blender backups
+*.blend1

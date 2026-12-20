@@ -1,0 +1,359 @@
+{
+ "name": "Bunny Arm Vb11",
+ "units": "mm",
+ "frame": "Blender Z up, the arm faces -Y at zero. Pitch joints turn about +X, yaw about +Z. The driven jaw (J6) turns about -X so + opens.",
+ "degrees": "0 = upright, horns fitted at the servo's zero. J1 + = the arm turns to its own left; J2, J3, J4 + = tip toward the front. Same numbers as Arm Doctor, the Follow page and the viewer.",
+ "sources": [
+  "docs/design-notes.md Kinematics: J2 axis 24 mm forward of J1 and about 112 mm up; upper arm 110; forearm 100; J4 to J5 55",
+  "hardware/viewer/vb11.html JOINTS: design ranges",
+  "hardware/viewer/vb11.html DATA: every printed part, servo, horn and screw as a real mesh, by kinematic group (read by scripts/viewer_to_parts.py)",
+  "firmware/head/BunnyHead/BunnyHead.ino: ROLL <deg> (0 = straight), EARS <deg> (0 closed .. 25 widest)",
+  "software/safety_limits.py: every safe range, direction and speed (filled in by build_all.py)"
+ ],
+ "joints": [
+  {
+   "id": "J1",
+   "name": "Base_yaw",
+   "parent": null,
+   "origin": [
+    0,
+    0,
+    0
+   ],
+   "axis": "z",
+   "servo": {
+    "bus_id": 1
+   }
+  },
+  {
+   "id": "J2",
+   "name": "Shoulder",
+   "parent": "J1",
+   "origin": [
+    0,
+    -24,
+    112
+   ],
+   "axis": "x",
+   "servo": {
+    "bus_id": 2
+   }
+  },
+  {
+   "id": "J3",
+   "name": "Elbow",
+   "parent": "J2",
+   "origin": [
+    0,
+    -24,
+    222
+   ],
+   "axis": "x",
+   "servo": {
+    "bus_id": 3
+   }
+  },
+  {
+   "id": "J4",
+   "name": "Wrist_pitch",
+   "parent": "J3",
+   "origin": [
+    0,
+    -24,
+    322
+   ],
+   "axis": "x",
+   "servo": {
+    "bus_id": 4
+   }
+  },
+  {
+   "id": "J5",
+   "name": "Head_roll",
+   "parent": "J4",
+   "origin": [
+    0,
+    -24,
+    377
+   ],
+   "axis": "z",
+   "head": {
+    "command": "ROLL",
+    "sign": 1,
+    "offset_deg": 0
+   },
+   "note": "J5 angle = the head's ROLL degrees (0 = straight). The model's Bunny and Fold have it at 90; the head's default safe range is -60..60, so they show at 60 until you save a wider range on the head (Arm Doctor > Move > Head safe range)."
+  },
+  {
+   "id": "J6",
+   "name": "Ears",
+   "parent": "J5",
+   "origin": [
+    0,
+    -10.5,
+    405
+   ],
+   "axis": "-x",
+   "head": {
+    "command": "EARS",
+    "sign": 1,
+    "offset_deg": 0
+   },
+   "note": "the driven jaw, on the MG90S horn. + opens"
+  },
+  {
+   "id": "J6i",
+   "name": "Ears_idler",
+   "parent": "J5",
+   "origin": [
+    0,
+    -37.5,
+    405
+   ],
+   "axis": "x",
+   "mirror_of": "J6",
+   "note": "the idler jaw: follows J6 mirrored (copy of its angle on the opposite axis); not keyed, not exported"
+  }
+ ],
+ "standins": [
+  {
+   "name": "Base",
+   "parent": null,
+   "shape": "cyl",
+   "at": [
+    0,
+    0,
+    0
+   ],
+   "d": 166,
+   "h": 61
+  },
+  {
+   "name": "Platter_yoke",
+   "parent": "J1",
+   "shape": "box",
+   "at": [
+    0,
+    -12,
+    86
+   ],
+   "size": [
+    60,
+    70,
+    50
+   ]
+  },
+  {
+   "name": "Upper_arm",
+   "parent": "J2",
+   "shape": "box",
+   "at": [
+    0,
+    -24,
+    167
+   ],
+   "size": [
+    48,
+    26,
+    154
+   ]
+  },
+  {
+   "name": "Forearm",
+   "parent": "J3",
+   "shape": "box",
+   "at": [
+    0,
+    -24,
+    272
+   ],
+   "size": [
+    48,
+    28,
+    141
+   ]
+  },
+  {
+   "name": "Wrist",
+   "parent": "J4",
+   "shape": "box",
+   "at": [
+    0,
+    -24,
+    350
+   ],
+   "size": [
+    30,
+    30,
+    50
+   ]
+  },
+  {
+   "name": "Head",
+   "parent": "J5",
+   "shape": "box",
+   "at": [
+    0,
+    -24,
+    405
+   ],
+   "size": [
+    69,
+    54,
+    40
+   ]
+  }
+ ],
+ "poses": {
+  "Bunny": {
+   "J1": 0,
+   "J2": -80,
+   "J3": 105,
+   "J4": -26,
+   "J5": 90,
+   "J6": 10
+  },
+  "Fold": {
+   "J1": 0,
+   "J2": -45,
+   "J3": 138,
+   "J4": 0,
+   "J5": 90,
+   "J6": 0
+  },
+  "Rest": {
+   "J1": 0,
+   "J2": -15,
+   "J3": 105,
+   "J4": 60,
+   "J5": 0,
+   "J6": 0
+  },
+  "Ready": {
+   "J1": 0,
+   "J2": 10,
+   "J3": 75,
+   "J4": 15,
+   "J5": 0,
+   "J6": 10
+  },
+  "Reach": {
+   "J1": 0,
+   "J2": 55,
+   "J3": 30,
+   "J4": 0,
+   "J5": 0,
+   "J6": 18
+  },
+  "Pick": {
+   "J1": 35,
+   "J2": 22.6,
+   "J3": 87.7,
+   "J4": 69.7,
+   "J5": 0,
+   "J6": 22
+  },
+  "Look": {
+   "J1": -30,
+   "J2": 5,
+   "J3": 60,
+   "J4": -20,
+   "J5": 0,
+   "J6": 4
+  },
+  "Mantis": {
+   "J1": -20,
+   "J2": -25,
+   "J3": 40,
+   "J4": 75,
+   "J5": -90,
+   "J6": 0
+  }
+ },
+ "waypoints": [
+  {
+   "into": "Fold",
+   "via": "Bunny",
+   "why": "W-04: into and out of Fold always through Bunny"
+  }
+ ],
+ "parts_from": {
+  "viewer": "hardware/viewer/vb11.html",
+  "frame": "data_x_front",
+  "groups": {
+   "base": null,
+   "tt": "J1",
+   "sh": "J2",
+   "el": "J3",
+   "wr": "J4",
+   "gr": "J5",
+   "jl": "J6",
+   "jr": "J6i"
+  },
+  "why": "vb11.html keeps each part in its group's own frame with the group's origin on the joint: base (fixed), tt platter (J1), sh upper arm (J2), el forearm (J3), wr wrist (J4), gr head (J5), jl / jr jaws",
+  "viewer_note": "path inside the project repo; pass --repo <repo folder> (or --viewer <page>)"
+ },
+ "actions": {
+  "Demo_hello": {
+   "keys": [
+    [
+     0,
+     "Bunny"
+    ],
+    [
+     5,
+     "Ready"
+    ],
+    [
+     10,
+     "Look"
+    ],
+    [
+     15,
+     "Ready"
+    ],
+    [
+     20,
+     "Bunny"
+    ]
+   ],
+   "why": "short demo for the export test, 5 s per move (under 30 deg/s)"
+  },
+  "Test_J1_plus10": {
+   "keys": [
+    [
+     0,
+     "Ready"
+    ],
+    [
+     3,
+     "Ready"
+    ],
+    [
+     6,
+     {
+      "pose": "Ready",
+      "J1": 10
+     }
+    ],
+    [
+     9,
+     {
+      "pose": "Ready",
+      "J1": 10
+     }
+    ],
+    [
+     12,
+     "Ready"
+    ],
+    [
+     13,
+     "Ready"
+    ]
+   ],
+   "why": "direction check for J1's sign: from Ready, J1 turns to +10 deg over 3 s, holds 3 s, comes back. +10 should turn the arm to its own left (your right when you face the arm). If it turns the other way, J1's sign is wrong: change it to +1 and re-export"
+  }
+ },
+ "about": "The arm's geometry for the Blender rig: joint positions and axes, poses, where the real parts come from. The limits are NOT here: build_all.py fills every joint's range, servo zero, direction, step limits and speeds from software/safety_limits.py (the file Arm Doctor uses), and the head's roll and ears from the range saved on the head."
+}

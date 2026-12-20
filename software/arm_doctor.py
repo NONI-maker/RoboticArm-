@@ -12,6 +12,10 @@ Only one program can use the COM port at a time: close Codex runs, the Arduino I
 Moves are limited to 1900 / 2048 / 2200 at a 40% torque limit.
 """
 import json, os, sys, threading, time, webbrowser, random
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # safety_limits.py, head_link.py sit next to this file
+import safety_limits
+from safety_limits import (SLOW_SPEED, SLOW_ACC, FAST_JOINTS, FAST_SPEED, FAST_ACC, STEPS_PER_DEG, J1_SAFE, J1_FRONT,
+                           CAL_PATH, load_limits, load_follow_settings, follow_limits, follow_zero)   # one source for every limit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEMO = "--demo" in sys.argv
@@ -22,7 +26,6 @@ NAMES = {1: "J1 base", 2: "J2 shoulder", 3: "J3 elbow", 4: "J4 wrist"}
 ADDR_TORQUE, ADDR_ACC, ADDR_GOAL, ADDR_SPEED, ADDR_TORQUE_LIMIT = 40, 41, 42, 46, 48
 ADDR_ID, ADDR_LOCK = 5, 55
 ADDR_POS, ADDR_LOAD, ADDR_VOLT, ADDR_TEMP = 56, 60, 62, 63
-SLOW_SPEED, SLOW_ACC = 400, 20
 ALLOWED_POS = {1900, 2048, 2200}
 LOCK = threading.Lock()
 
@@ -242,7 +245,6 @@ def act_move(q):
 
 # ---------------------------------------------------------------- background jobs: sweep / record / play
 HERE = os.path.dirname(os.path.abspath(__file__))
-CAL_PATH = os.path.join(HERE, "desk_arm_calibration.json")
 REC_DIR = os.path.join(HERE, "recordings")
 W = {"thread": None, "stop": threading.Event(), "mode": None, "t0": 0, "pos": {}, "lo": {}, "hi": {}, "wrap": {},
      "over": {}, "side": {}, "last": {}, "pushed": {}, "release": {}, "lim": {},
@@ -251,14 +253,6 @@ W = {"thread": None, "stop": threading.Event(), "mode": None, "t0": 0, "pos": {}
 
 def busy():
     return W["thread"] is not None and W["thread"].is_alive()
-
-
-def load_limits():
-    try:
-        with open(CAL_PATH) as f:
-            return {int(k): (v["min"], v["max"]) for k, v in json.load(f).get("joints", {}).items()}
-    except Exception:
-        return {}
 
 
 def stop_worker(timeout=3):
@@ -340,8 +334,8 @@ def _watch(b, record=False, max_s=120, feel=False):
     W["stop"].clear()          # a normal stop: torque stays off, nothing else to undo
 
 
-def _play(b, rows, limit_pct):
-    lim = load_limits()
+def _play(b, rows, limit_pct, head_rows=None):
+    lim = follow_limits()          # the same safe range as everything else (safety_limits.py)
     clamp = lambda i, p: max(lim.get(i, (0, 4095))[0], min(lim.get(i, (0, 4095))[1], int(p)))
     for i in JOINTS:
         b.w(i, ADDR_TORQUE_LIMIT, limit_pct * 10, 2); b.w(i, ADDR_TORQUE, 1)
@@ -358,14 +352,26 @@ def _play(b, rows, limit_pct):
     else:
         W["error"] = "Couldn't reach the first pose in 8 s (blocked, or torque limit too low). Torque turned off."
         W["stop"].set(); return
-    for i in JOINTS: b.w(i, ADDR_ACC, 0); b.w(i, ADDR_SPEED, 0, 2)
+    # Plays at the same servo speed and acceleration as everything else (safety_limits.py): a recording keyed faster
+    # than that is followed as fast as the safe speed allows, never faster.
     W["msg"] = "Playing…"; t0 = time.time()
+    head = head_link.get(DEMO) if head_rows else None
+    hk, h_last, h_sent = 0, 0.0, {}
     for k, r in enumerate(rows):
         while time.time() - t0 < r[0] - rows[0][0]:
             if W["stop"].is_set(): return
             time.sleep(0.003)
         for i, p in zip(JOINTS, r[1:]): b.goal_nowait(i, clamp(i, p))
         if k % 4 == 0: W["pos"] = dict(zip(JOINTS, r[1:]))
+        if head and time.time() - h_last >= 0.2:        # head roll / ears: at most 5 lines a second, only when they change
+            el = time.time() - t0
+            while hk + 1 < len(head_rows) and head_rows[hk + 1][0] - head_rows[0][0] <= el: hk += 1
+            for cmd, v in head_rows[hk][1].items():
+                if abs(v - h_sent.get(cmd, 1e9)) >= 2:
+                    try: head.send(f"{cmd} {v:.0f}")
+                    except Exception: pass
+                    h_sent[cmd] = v
+            h_last = time.time()
     W["msg"] = "Done. Torque stays on, holding the last pose. Press Torque OFF to relax."
 
 
@@ -423,8 +429,60 @@ def act_play(q):
                 raise BusError(f"J{i} crosses the 0 / 4095 point at {rows[k][0]:.1f} s in this recording. Playing it would swing J{i} "
                                f"almost a full turn the other way at full speed. Not played: record it again without turning J{i} that far.")
     pct = 60 if int(q.get("limit", 40)) >= 60 else 40
-    start_worker("play", q["port"], _play, rows=rows, limit_pct=pct)
-    return {"ok": True, "seconds": rows[-1][0] - rows[0][0]}
+    head_rows = _read_head_rows(path[:-4] + ".head.csv") if path.endswith(".csv") else None
+    start_worker("play", q["port"], _play, rows=rows, limit_pct=pct, head_rows=head_rows)
+    return {"ok": True, "seconds": rows[-1][0] - rows[0][0], "head": bool(head_rows)}
+
+
+def _read_head_rows(path):
+    """<name>.head.csv next to a recording: t,ROLL,EARS in the head's own degrees (the Blender bridge writes it)."""
+    import csv
+    if not os.path.exists(path): return None
+    with open(path) as f:
+        r = list(csv.reader(f))
+    if len(r) < 2: return None
+    cols = [c.strip().upper() for c in r[0][1:]]
+    out = []
+    for row in r[1:]:
+        try: out.append((float(row[0]), {c: float(v) for c, v in zip(cols, row[1:]) if c in ("ROLL", "EARS")}))
+        except (ValueError, IndexError): continue
+    return out or None
+
+
+def act_recording_save(q):
+    """A recording sent from Blender: rows of t + J1..J4 in steps (+ optional head rows t, ROLL, EARS).
+    Checked here again: no jump over 1500 steps, every value clamped to the safe range (counted)."""
+    import csv
+    name = "".join(c for c in str(q.get("name", "")).strip() if c.isalnum() or c in "-_")[:40]
+    if not name: raise BusError("Give the recording a name.")
+    rows = q.get("rows") or []
+    try:
+        rows = [[round(float(r[0]), 3)] + [int(round(float(x))) for x in r[1:5]] for r in rows]
+    except (TypeError, ValueError, IndexError):
+        raise BusError("The recording's rows aren't t + four servo positions.")
+    if len(rows) < 2 or any(len(r) != 5 for r in rows): raise BusError("The recording needs at least two rows of t + J1..J4.")
+    if any(rows[k][0] <= rows[k - 1][0] for k in range(1, len(rows))): raise BusError("The recording's times must go up.")
+    lim = follow_limits(); clamped = {}
+    for r in rows:
+        for j, i in enumerate(JOINTS, start=1):
+            lo, hi = lim.get(i, (0, 4095)); v = max(lo, min(hi, r[j]))
+            if v != r[j]: clamped[i] = clamped.get(i, 0) + 1; r[j] = v
+    for k in range(1, len(rows)):
+        for j, i in enumerate(JOINTS, start=1):
+            if abs(rows[k][j] - rows[k - 1][j]) > safety_limits.MAX_JUMP_STEPS:
+                raise BusError(f"J{i} jumps {abs(rows[k][j] - rows[k - 1][j])} steps at {rows[k][0]} s. Not saved.")
+    os.makedirs(REC_DIR, exist_ok=True)
+    with open(os.path.join(REC_DIR, name + ".csv"), "w", newline="") as f:
+        w = csv.writer(f); w.writerow(["t"] + [f"J{i}" for i in JOINTS]); w.writerows(rows)
+    hp = os.path.join(REC_DIR, name + ".head.csv"); head = q.get("head") or []
+    if head:
+        with open(hp, "w", newline="") as f:
+            w = csv.writer(f); w.writerow(["t", "ROLL", "EARS"])
+            for r in head: w.writerow([round(float(r[0]), 3), round(float(r[1]), 1), round(float(r[2]), 1)])
+    elif os.path.exists(hp):
+        os.remove(hp)                                    # an older head file for this name would no longer match
+    return {"ok": True, "saved": name + ".csv", "head": bool(head), "rows": len(rows),
+            "clamped": {str(k): v for k, v in clamped.items()}, "seconds": rows[-1][0] - rows[0][0]}
 
 
 def act_live(q):
@@ -434,7 +492,7 @@ def act_live(q):
 
 
 def act_files(q):
-    recs = sorted(f for f in os.listdir(REC_DIR) if f.endswith(".csv")) if os.path.isdir(REC_DIR) else []
+    recs = sorted(f for f in os.listdir(REC_DIR) if f.endswith(".csv") and not f.endswith(".head.csv")) if os.path.isdir(REC_DIR) else []
     lim = load_limits()
     return {"recordings": recs, "limits": {str(k): v for k, v in lim.items()}}
 
@@ -456,36 +514,10 @@ ACTIONS = {"ports": act_ports, "scan": act_scan, "widescan": act_widescan, "stat
 # Which way each servo turns for "+" is measured once with the page's direction check -> follow_settings.json.
 FOLLOW_DIR = os.path.join(HERE, "follow")
 FOLLOW_SETTINGS = os.path.join(HERE, "follow_settings.json")
-STEPS_PER_DEG = 4096 / 360
-J1_SAFE = (1707, 4038)        # the base's safe travel, measured by hand (Jin, Dec 4); follow_settings.json "j1_range" overrides
-J1_FRONT = 3091               # base position that faces the person at the laptop; follow_settings.json "j1_front" overrides
 FOLLOW_HZ, HOLD_AFTER, PARK_AFTER, HOT_C = 20, 1.0, 10.0, 60
-FAST_JOINTS, FAST_SPEED, FAST_ACC = (1, 4), 800, 50   # base + wrist, only while the page asks (the happy dance, ~1.2 s)
 F = {"target": {}, "t": 0.0, "end": False, "sent": {}, "temp": {}, "refused": 0, "sign": {}, "fast": False,
      "src": "", "src_t": 0.0, "clamped": {}}      # src: who drives the arm now (follow, poses, dance, blender); clamped: per joint, this run
 GUESS_J4 = 15                 # deg: until the wrist's direction is checked, it only nods this far
-
-
-def load_follow_settings():
-    try:
-        with open(FOLLOW_SETTINGS) as f: s = json.load(f)
-    except Exception:
-        s = {}
-    s.setdefault("sign", {})
-    return s
-
-
-def follow_limits():
-    lim = load_limits()
-    j1 = load_follow_settings().get("j1_range") or J1_SAFE
-    lo, hi = lim.get(1, tuple(j1))
-    lim[1] = (max(lo, int(j1[0])), min(hi, int(j1[1])))
-    return lim
-
-
-def follow_zero(s):
-    """Servo position for 0 deg on each joint: the base faces you; the others are straight up (2048)."""
-    return {1: int(s.get("j1_front", J1_FRONT)), 2: 2048, 3: 2048, 4: 2048}
 
 
 def _send_goals(b, goals):
@@ -642,7 +674,6 @@ def act_follow_stop(q):
 
 
 # ---------------------------------------------------------------- the head: Arm Doctor holds its one Bluetooth link (head_link.py)
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # head_link.py sits next to this file
 import head_link
 
 
@@ -650,11 +681,38 @@ def act_head_status(q):
     return head_link.get(DEMO).status()
 
 
+HEAD_RANGE = {}                # the head's saved safe range, from the last RANGE reply seen (servo degrees)
+
+
+def _note_head_range(reply):
+    """'range roll <min> <straight> <max> ears <closed> <widest>' -> HEAD_RANGE (the Blender rig and /api/limits use it)."""
+    try:
+        v = str(reply or "").split()
+        if len(v) >= 8 and v[0] == "range" and v[1] == "roll" and v[5] == "ears":
+            HEAD_RANGE.update(roll={"min": float(v[2]), "zero": float(v[3]), "max": float(v[4])},
+                              ears={"zero": float(v[6]), "max": float(v[7])})
+    except ValueError:
+        pass
+
+
 def act_head_send(q):
     """One line for the head. expect: wait for the answer that starts with it. hold: s the camera's lines wait (a manual test)."""
     exp = q.get("expect")
-    return head_link.get(DEMO).send(q.get("line", ""), expect=str(exp) if exp else None,
-                                    timeout=min(5.0, float(q.get("timeout", 1.5))), hold=min(30.0, float(q.get("hold", 0))))
+    out = head_link.get(DEMO).send(q.get("line", ""), expect=str(exp) if exp else None,
+                                   timeout=min(5.0, float(q.get("timeout", 1.5))), hold=min(30.0, float(q.get("hold", 0))))
+    if isinstance(out, dict): _note_head_range(out.get("reply"))
+    return out
+
+
+def act_limits(q):
+    """Every safe range and speed in one answer (safety_limits.py): the Blender rig and add-on read this."""
+    if not HEAD_RANGE and q.get("ask_head"):
+        try:
+            h = head_link.get(DEMO)
+            if h.status().get("connected"): act_head_send({"line": "RANGE", "expect": "range", "timeout": 1.5})
+        except Exception:
+            pass
+    return safety_limits.summary(HEAD_RANGE or None)
 
 
 def act_head_reconnect(q):
@@ -912,7 +970,7 @@ def act_follow_settings(q):
     return {"sign": s["sign"], "limits": {str(k): v for k, v in lim.items()}, "front": follow_zero(s)[1]}
 
 
-ACTIONS_JOBS.update({"head_status": act_head_status, "head_send": act_head_send, "head_reconnect": act_head_reconnect,
+ACTIONS_JOBS.update({"limits": act_limits, "recording_save": act_recording_save, "head_status": act_head_status, "head_send": act_head_send, "head_reconnect": act_head_reconnect,
                      "head_scan": act_head_scan, "head_connect": act_head_connect, "head_disconnect": act_head_disconnect,
                      "release_all": act_release_all, "hello": act_hello, "quit": act_quit,
                      "fw_info": act_fw_info, "fw_upload": act_fw_upload, "fw_status": act_fw_status})
@@ -1130,7 +1188,7 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
 </section>
 <section>
   <h2>Blender live link</h2>
-  <p class="lead">Animate the rig in Blender and the real arm follows. In Blender: open the arm's rig (<code>bunny_arm_vb11.blend</code>), Scripting → Open <code>software/blender/bunny_live_link.py</code> → Run Script, then the <b>Bunny Arm</b> tab in the 3D view's sidebar (N): <b>Start live link</b>, pose the rig or <b>Play on the arm</b>. Blender only sends angles to Arm Doctor, so the same safe ranges, speed limits and watchdog apply.</p>
+  <p class="lead">Animate the rig in Blender and the real arm follows. Open <code>hardware/blender/bunny_arm_rig.blend</code> in Blender 4.2 or newer and press <b>Allow Execution</b>, then use the <b>Bunny Arm</b> tab in the 3D view's sidebar (N): <b>Start live link</b>, pose the rig or <b>Play on the arm</b>, <b>Check action</b>, <b>Send to Arm Doctor</b> (it shows up under Animations). The rig's bones are held to the same safe ranges as the arm, and Blender only sends angles to Arm Doctor, so the same limits, speeds and watchdog apply. Steps: <code>docs/blender.md</code>.</p>
   <div class="row"><span class="res">Now:</span><span id="blState" class="res">–</span></div>
 </section>
 </main>

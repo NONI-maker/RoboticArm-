@@ -37,9 +37,9 @@ Six tabs:
 
 The 3D model button opens `hardware/viewer/vb11.html`. The app finds `hardware/` through the relative path `../hardware`, so keep the repo layout.
 
-**One safety layer.** Everything that moves the arm live (the Follow tab, Poses, Dance, the Blender live link) sends joint angles to Arm Doctor's follow loop, and only the follow loop talks to the servos. It holds every joint inside its saved safe range (anything past it is held at the edge and reported as "clamped"), refuses jumps over 1500 steps, keeps the servos' speed and acceleration limits (speed 400, or 800 for the base and wrist during a dance), parks the arm upright if frames stop for 10 s, and stops at 60 °C. One source drives at a time: frames from another source are ignored until the current one has been quiet for 1 s. Recordings are checked against the safe ranges before the first move. (The collision gate in the bunny-arm folder isn't in this repo yet.)
+**One safety layer.** Everything that moves the arm live (the Follow tab, Poses, Dance, the Blender live link) sends joint angles to Arm Doctor's follow loop, and only the follow loop talks to the servos. It holds every joint inside its saved safe range (anything past it is held at the edge and reported as "clamped"), refuses jumps over 1500 steps, keeps the servos' speed and acceleration limits (speed 400, or 800 for the base and wrist during a dance), parks the arm upright if frames stop for 10 s, and stops at 60 °C. One source drives at a time: frames from another source are ignored until the current one has been quiet for 1 s. Recordings play inside the same safe ranges and at the same speed (400, acceleration 20). Every limit comes from one file, `software/safety_limits.py` (run it to print them); the Blender rig is built from it too. (The collision gate in the bunny-arm folder isn't in this repo yet.)
 
-**Blender live link** (`software/blender/bunny_live_link.py`): open the arm's rig in Blender, run the script, and use the **Bunny Arm** tab in the 3D view's sidebar: Start live link (Arm Doctor glides upright, then follows the rig), Play on the arm (plays the timeline), Stop. It reads each J1–J4 bone's angle and sends it to Arm Doctor 20 times a second; the panel shows when a joint was clamped.
+**Blender bridge**: `hardware/blender/bunny_arm_rig.blend` is the arm with its real parts and a rig held to the safe ranges, with the **Bunny Arm** panel inside (live link, check, send, poses, update limits). Steps in [blender.md](blender.md).
 
 ## desk_arm_bus.py (command line)
 
@@ -143,7 +143,7 @@ The demo is Noam's showcase from the 3D model (`hardware/viewer/vb11.html`, Play
 
 **Safety in the follow worker** (`_follow` in `arm_doctor.py`)
 - 40% torque limit, speed 400, acceleration 20. Exception: while a happy or angry move plays, the base and wrist (J1, J4) run at speed 800, acceleration 50, and go back to 400 / 20 when it ends.
-- Every goal is clamped to the safe ranges. J1 stays within `J1_SAFE` = 1707–4038, measured by hand.
+- Every goal is clamped to the safe ranges from `safety_limits.py`: the calibrated steps, J1 also within `J1_SAFE` = 1707–4038 (measured by hand), and each joint within its envelope (J1 ±90°, J2 −90…80°, J3 0…155°, J4 ±80°).
 - Jumps of more than 1500 steps are refused.
 - Goals go out as one SYNC WRITE broadcast. Servos don't reply to a broadcast; unread replies to single writes used to corrupt the next position reading.
 - Watchdog: no frame for 1 s, it holds still; for 10 s, it goes back to the start pose and stops, torque on. Chrome pauses background tabs, so keep the Follow tab in front.

@@ -51,6 +51,8 @@ Details: [docs/software.md](docs/software.md).
 
 **3D model:** open [`hardware/viewer/vb11.html`](hardware/viewer/vb11.html) in a browser (download it first; it needs internet for the 3D library). It shows every part, the poses, the cable routes and the BOM.
 
+**Blender:** [`hardware/blender/bunny_arm_rig.blend`](hardware/blender) is the arm rigged with its real parts, every joint held to the safe range; animate it and play it on the arm. Steps: [docs/blender.md](docs/blender.md).
+
 ## Repo map
 
 ```
@@ -64,6 +66,7 @@ docs/
   wiring.md             bus, power, head lead, cable lengths
   software.md           Arm Doctor, desk_arm_bus.py, servo IDs, calibration, the control interface
   head.md               the 2.0in head, screen, XIAO, firmware plan
+  blender.md            the Blender rig and bridge: animate, check, play on the arm
   pose-reactions.md     the Follow page's pose reactions: the plan, and how it was built and tested
   design-notes.md       how the design works and why (joints, torque, fits, poses)
   known-issues.md       open problems and the to-do list
@@ -75,8 +78,11 @@ hardware/
   plates/               ready Bambu P2S plates (.3mf)
   parts.csv             one line per STL: part, colour, size, mass, how it sits
   viewer/vb11.html      interactive 3D model of the whole arm
+  blender/              the arm rigged in Blender (real parts, safe-range bone limits, the bridge panel inside)
 software/
   arm_doctor.py         local web app: build guide, servo health check, safe range, record and play
+  safety_limits.py      every safe range and speed, in one place (Arm Doctor and Blender read it)
+  blender/              Blender bridge: panel, rig builder, export
   desk_arm_bus.py       command-line tool (scan, status, move, center, limit, record, play)
   desk_arm_setup.py     interactive ID setup (older tool)
   ARM_DOCTOR.bat        Windows launcher
