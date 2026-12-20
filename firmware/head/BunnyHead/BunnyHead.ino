@@ -78,7 +78,9 @@ const float DEF_EAR_WIDE = 115; // servo angle at the widest spread (25 deg open
 const float DEF_ROLL_MIN = 30, DEF_ROLL_ZERO = 90, DEF_ROLL_MAX = 150;   // servo angles: one end, straight, the other end
 const float ROLL_DIR   = 1;    // +1 or -1: which way positive roll turns
 float EAR_ZERO, EAR_DIR, EAR_MAX, ROLL_ZERO, ROLL_MIN, ROLL_MAX;          // in use (from the saved range)
-float rawEar = -1, rawRoll = -1;                                          // SERVO jog: a raw servo angle, or -1
+float rawEar = -1, rawRoll = -1;                                          // SERVO jog: where the servo is now (raw angle), or -1
+float rawEarGoal = -1, rawRollGoal = -1;                                  // SERVO jog: where it's going (eased, not a jump)
+const float JOG_SPEED = 60;                                               // deg per second for SERVO jogs: a jump pulls a current spike that can brown out the head
 Preferences prefs;
 String fmt(const char *f, ...);
 const float EAR_SPEED  = 160;  // deg per second
@@ -277,8 +279,8 @@ void writeServos() {
 }
 // leave SERVO jog: carry on smoothly from where the servo is
 void endJog() {
-  if (rawEar >= 0) { earNow = earGoal = clampf(EAR_DIR * (rawEar - EAR_ZERO), 0, EAR_MAX); rawEar = -1; }
-  if (rawRoll >= 0) { rollNow = rollGoal = clampf(ROLL_DIR * (rawRoll - ROLL_ZERO), ROLL_MIN, ROLL_MAX); rawRoll = -1; }
+  if (rawEar >= 0) { earNow = earGoal = clampf(EAR_DIR * (rawEar - EAR_ZERO), 0, EAR_MAX); rawEar = rawEarGoal = -1; }
+  if (rawRoll >= 0) { rollNow = rollGoal = clampf(ROLL_DIR * (rawRoll - ROLL_ZERO), ROLL_MIN, ROLL_MAX); rawRoll = rawRollGoal = -1; }
 }
 // the saved safe range, as servo angles: roll min / straight / max, ears closed / widest
 void setRange(float rMin, float rZero, float rMax, float eZero, float eWide) {
@@ -304,6 +306,8 @@ String rangeText() {
              ROLL_ZERO + ROLL_DIR * (ROLL_DIR > 0 ? ROLL_MAX : ROLL_MIN), EAR_ZERO, EAR_ZERO + EAR_DIR * EAR_MAX);
 }
 void stepServos(float dt) {
+  if (rawEar >= 0 && rawEarGoal >= 0) rawEar += clampf(rawEarGoal - rawEar, -JOG_SPEED * dt, JOG_SPEED * dt);      // SERVO jogs, eased
+  if (rawRoll >= 0 && rawRollGoal >= 0) rawRoll += clampf(rawRollGoal - rawRoll, -JOG_SPEED * dt, JOG_SPEED * dt);
   float de = clampf(earGoal - earNow, -earSpeed * dt, earSpeed * dt), dr = clampf(rollGoal - rollNow, -ROLL_SPEED * dt, ROLL_SPEED * dt);
   earNow += de; rollNow += dr; writeServos();
 }
@@ -357,11 +361,14 @@ volatile bool bleOn = false;            // a central (the page) is connected
 QueueHandle_t bleLines;                 // whole lines from Bluetooth, handed to the main loop
 struct BleLine { char s[128]; };
 bool fromBle = false;                   // the command being handled came over Bluetooth
+volatile unsigned long bleLastRx = 0;   // when the last Bluetooth write arrived (Arm Doctor pings every 2 s)
+const unsigned long BLE_QUIET = 15000;  // ms of silence on a link: advertise again so Arm Doctor can get back in
 
 class RxCallbacks : public BLECharacteristicCallbacks {
   String buf;                           // a line can arrive in several writes
   void onWrite(BLECharacteristic *c) {
     String v = c->getValue();
+    bleLastRx = millis();
     for (unsigned i = 0; i < v.length(); i++) {
       char ch = v[i];
       if (ch == '\n' || ch == '\r') {
@@ -371,11 +378,17 @@ class RxCallbacks : public BLECharacteristicCallbacks {
     }
   }
 };
-volatile int bleConns = 0;              // Windows can hold its own link to the head (after pairing it in Settings): stay open to Chrome too
+volatile int bleConns = 0;              // links open now. One at a time: Arm Doctor is the only program that should hold the head
+volatile bool bleAdvertising = true;
 class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer *s) { bleConns++; bleOn = true; BLEDevice::startAdvertising(); }               // keep advertising: room for a second central
-  void onDisconnect(BLEServer *s) { if (bleConns > 0) bleConns--; bleOn = bleConns > 0; BLEDevice::startAdvertising(); }   // ready for the page to come back
+  void onConnect(BLEServer *s) { bleConns++; bleOn = true; bleLastRx = millis(); BLEDevice::stopAdvertising(); bleAdvertising = false; }   // one link: nobody else can latch on
+  void onDisconnect(BLEServer *s) { if (bleConns > 0) bleConns--; bleOn = bleConns > 0; BLEDevice::startAdvertising(); bleAdvertising = true; }   // ready for Arm Doctor to come back
 };
+// A link that went quiet (the laptop slept, Arm Doctor was killed, Windows kept a dead link): advertise again, so a new
+// connection can get in even if the old one never closes properly. Checked from the main loop.
+void bleWatchdog(unsigned long now) {
+  if (bleOn && !bleAdvertising && now - bleLastRx > BLE_QUIET) { BLEDevice::startAdvertising(); bleAdvertising = true; Serial.println("bluetooth link quiet, advertising again"); }
+}
 void bleStart() {
   bleLines = xQueueCreate(16, sizeof(BleLine));
   BLEDevice::init(BLE_NAME);
@@ -437,8 +450,9 @@ void handle(String line) {
     char w[8] = ""; float d = -1; sscanf(arg.c_str(), "%7s %f", w, &d); String which(w); which.toUpperCase();
     if (d < 0 || d > 180 || (which != "ROLL" && which != "EARS")) { reply("err SERVO ROLL|EARS 0..180"); return; }
     emote = -1; camLink = false;
-    if (which == "ROLL") rawRoll = d; else rawEar = d;
-    writeServos(); reply(fmt("ok servo %s %.0f", which == "ROLL" ? "roll" : "ears", d)); }
+    if (which == "ROLL") { if (rawRoll < 0) rawRoll = ROLL_ZERO + ROLL_DIR * rollNow; rawRollGoal = d; }   // start from where it is, glide there
+    else { if (rawEar < 0) rawEar = EAR_ZERO + EAR_DIR * earNow; rawEarGoal = d; }
+    reply(fmt("ok servo %s %.0f", which == "ROLL" ? "roll" : "ears", d)); }
   else if (cmd == "RANGE") {                                         // RANGE | RANGE ROLL min straight max | RANGE EARS closed widest | RANGE RESET
     char w[8] = ""; float a = -1, b = -1, c = -1; int n = sscanf(arg.c_str(), "%7s %f %f %f", w, &a, &b, &c); String which(w); which.toUpperCase();
     float rMin = ROLL_ZERO + ROLL_DIR * (ROLL_DIR > 0 ? ROLL_MIN : ROLL_MAX), rMax = ROLL_ZERO + ROLL_DIR * (ROLL_DIR > 0 ? ROLL_MAX : ROLL_MIN);
@@ -501,7 +515,7 @@ void setup() {
   Serial.begin(115200);
   loadRange();                                              // the safe range saved on the head (or the defaults)
   ledcAttach(EAR_PIN, SERVO_HZ, SERVO_BITS); ledcAttach(ROLL_PIN, SERVO_HZ, SERVO_BITS);
-  writeServos();                                            // ears closed, head straight
+  ledcWrite(EAR_PIN, 0); ledcWrite(ROLL_PIN, 0);            // no pulses yet: both servos stay limp until the end of setup
 
   SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
   tft.init(240, 320); tft.setSPISpeed(40000000); tft.setRotation(TFT_ROTATION); tft.invertDisplay(TFT_INVERT);
@@ -517,7 +531,11 @@ void setup() {
   }
   bleStart();
   bootText("Bluetooth: BunnyHead", "waiting for the Follow page");
-  delay(2000);
+  // Servos last, one at a time. Each one jumps to its start angle when its pulses begin; both at once, while Bluetooth
+  // and the screen start, can pull the 5 V down far enough to restart the head (brownout).
+  servoAngle(EAR_PIN, EAR_ZERO + EAR_DIR * earNow); delay(400);     // ears closed
+  servoAngle(ROLL_PIN, ROLL_ZERO + ROLL_DIR * rollNow); delay(400);  // head straight
+  delay(1200);
   randomSeed(esp_random());
   Serial.printf("BunnyHead ready (USB and Bluetooth \"BunnyHead\"), started by: %s. HELP for commands.\n", resetName());
 }
@@ -527,6 +545,7 @@ void loop() {
   unsigned long now = millis(); float dt = (now - last) / 1000.0f; last = now; if (dt > 0.1f) dt = 0.1f;
   pollInput();
   linkWatchdog(now);
+  bleWatchdog(now);
   runEmote(now);
   stepServos(dt);
   if (!lookFixed) { lookTX = sinf(now / 2300.0f) * 0.6f; lookTY = sinf(now / 3100.0f) * 0.3f; }

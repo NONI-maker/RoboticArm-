@@ -22,7 +22,8 @@ NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"   # the head's answers arrive he
 CHUNK = 20                                          # bytes per write: fits any Bluetooth link
 PING_EVERY = 2.0                                    # s between PINGs while connected
 SILENT_DROP = 7.0                                   # s without any answer: the link is dead (the head restarted?), connect again
-RETRY_EVERY = 2.0                                   # s between tries while the head isn't found
+RETRY_EVERY = 2.0                                   # s before the next try; doubles after each failed try, up to RETRY_MAX
+RETRY_MAX = 10.0
 CONNECT_TIMEOUT = 15.0
 CAMERA = ("E ",)                                    # camera lines: only the newest one matters, older ones are dropped
 SETTINGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "head_settings.json")
@@ -224,7 +225,8 @@ class HeadLink:
             if self.want: self.state = "searching"
             if self.kick: continue
             self.wake.clear()
-            try: await asyncio.wait_for(self.wake.wait(), RETRY_EVERY)
+            wait = RETRY_EVERY if self.tries <= 1 else min(RETRY_MAX, RETRY_EVERY * 2 ** (self.tries - 1))   # back off while it keeps failing
+            try: await asyncio.wait_for(self.wake.wait(), wait)
             except asyncio.TimeoutError: pass
 
     async def _scan(self, seconds):

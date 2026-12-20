@@ -81,7 +81,7 @@ E <mood> <gx> <gy>        e.g.  E happy 0.12 -0.30
 
 ### Bluetooth link
 
-The head advertises as **BunnyHead** with the Nordic UART service, so phone apps such as nRF Connect can talk to it too.
+The head advertises as **BunnyHead** with the Nordic UART service. It takes **one link at a time**: once Arm Doctor (or a phone app such as nRF Connect) is connected, it stops advertising, so nothing else can latch on, and it advertises again when that link closes. If a link goes quiet for 15 s (the laptop slept, Arm Doctor was killed), it advertises again anyway, so Arm Doctor can get back in. Servos start one at a time after Bluetooth and the screen are up, and the Head safe range steps glide at 60°/s instead of jumping, so the 5 V from the LM2596 doesn't dip and restart the head.
 
 | | UUID | |
 |---|---|---|
