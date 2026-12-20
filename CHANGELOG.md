@@ -6,10 +6,12 @@ Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 
 - Arm Doctor now holds the head's Bluetooth link itself (`software/head_link.py`, Python `bleak`). It finds BunnyHead when it starts, pings it every 2 s, and connects again by itself when the link drops or the head goes quiet for 7 s (for example after a brownout restart).
 - The Follow page and the Move tab no longer connect the head. They send their lines to Arm Doctor (`/api/head_status`, `/api/head_send`, `/api/head_reconnect`), so both can be open at once and a page reload changes nothing. The head's button only asks Arm Doctor to connect again.
-- Arm Doctor's top bar shows a **head** pill next to the arm's. The Move tab's head line shows the head's last start reason (`brownout` = the servos pulled its power down) and how often the link dropped.
+- Arm Doctor's top bar shows the head's link next to the arm's. The Move tab's head line shows the head's last start reason (`brownout` = the servos pulled its power down) and how often the link dropped.
 - A step in Head safe range holds the Follow page's camera lines for 8 s, so the two pages don't fight over the ears.
 - The Follow page opened on its own (without Arm Doctor) still connects the head with Web Bluetooth, as before.
 - `ARM_DOCTOR.bat` / `.command` install `bleak` once if the `.venv` doesn't have it. No change to the head firmware.
+- One Bluetooth button: **🔵 Connect head** in Arm Doctor's top bar shows the head's link and connects it again with one press. The Move tab and the Follow tab have no head connect button of their own, only its status.
+- The Follow page is now Arm Doctor's **Follow** tab (next to Build, Check and Move), so everything is on one page. It loads the first time you open the tab and keeps running when you switch tabs; ■ Torque OFF in the top bar stops it, and space does too while the tab shows. `/follow/` still opens on its own.
 
 ## Head safe range (December 2026)
 

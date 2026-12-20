@@ -22,13 +22,14 @@ software\ARM_DOCTOR.bat            :: real arm
 python software\arm_doctor.py --demo  :: fake servos, to try the app without the arm
 ```
 
-Opens http://127.0.0.1:8765 with three tabs:
+Opens http://127.0.0.1:8765 with four tabs:
 
 - **Build:** every assembly step with the laptop buttons for it (scan, set ID, centre, status). The Print step lists every file in `hardware/stl/` for download.
 - **Check:** servo health check (bus scan, readings, hand check, move check, report).
 - **Move:** measure the safe range, record and play back moves. **Head safe range**: J5 and the ears (step to each end, Save; the head stores it). See [head.md](head.md).
+- **Follow:** the camera page (below), inside Arm Doctor.
 
-**The head:** Arm Doctor holds the head's Bluetooth link (`head_link.py`). It connects to BunnyHead by itself when it starts and reconnects when the link drops; the **head** pill in the top bar shows it. No page connects the head. Needs the `bleak` package, which `ARM_DOCTOR.bat` installs the first time.
+**The head:** Arm Doctor holds the head's Bluetooth link (`head_link.py`). It connects to BunnyHead by itself when it starts and reconnects when the link drops; the **🔵 head** button in the top bar shows it, and one press connects it again. It's the only connect button for the head. No page connects the head. Needs the `bleak` package, which `ARM_DOCTOR.bat` installs the first time.
 
 The 3D model button opens `hardware/viewer/vb11.html`. The app finds `hardware/` through the relative path `../hardware`, so keep the repo layout.
 
@@ -54,7 +55,7 @@ Run from `software/`, e.g. `.venv\Scripts\python.exe desk_arm_bus.py COM3 status
 
 ## Follow page (camera control)
 
-The Follow page makes the arm follow you with the laptop's webcam. Open it from **Follow ↗** in Arm Doctor's top bar, or at http://127.0.0.1:8765/follow/. Use Chrome: the page needs the camera, and the optional T-Display link uses Web Serial.
+The Follow page makes the arm follow you with the laptop's webcam. It's Arm Doctor's **Follow** tab, next to Build, Check and Move (it loads the first time you open the tab), and it still opens on its own at http://127.0.0.1:8765/follow/. Switching to another tab keeps it running: the arm and head carry on, the other tabs say "Busy with follow" while the arm follows, and ■ Torque OFF in the top bar always stops it. Use Chrome: the page needs the camera, and the optional T-Display link uses Web Serial.
 
 **How it works**
 - The page (`software/follow/`) runs in the browser. It loads p5.js and ml5.js from a CDN, so it needs internet.
@@ -63,7 +64,7 @@ The Follow page makes the arm follow you with the laptop's webcam. Open it from 
 
 **On the page**
 
-The controls under the video, top to bottom: Start following / Play demo / Stop / Torque OFF / Connect head; **Mode**, five cards grouped by what moves the arm (follows your face: 1–3, follows your hand: 4, you move it: 5) with the settings for the chosen mode under them; and **Setup and testing**, folded away, with the Flip buttons, the direction check and the camera and T-Display buttons.
+The controls under the video, top to bottom: Start following / Play demo / Stop / Torque OFF / the head's status; **Mode**, five cards grouped by what moves the arm (follows your face: 1–3, follows your hand: 4, you move it: 5) with the settings for the chosen mode under them; and **Setup and testing**, folded away, with the Flip buttons, the direction check and the camera and T-Display buttons.
 
 | Control | What it does |
 |---|---|
@@ -81,7 +82,7 @@ The controls under the video, top to bottom: Start following / Play demo / Stop 
 | Direction check (Setup and testing) | Per joint: moves to 2048, then 2200 (about 13°); you click which way it went. |
 | Hand signs | Modes 1–4, any hand. Thumbs-up: happy move, about 1.2 s (base wiggles ±10° twice while the head nods). Middle finger: angry move (head back 20° and a short shake for 1.2 s, then turned 25° away, head down, while the mood lasts). |
 | Keys | c calibrate the camera, m mirror, w pretend wave, 1 / 2 pretend thumbs-up / middle finger, h (mode 4) your hand's distance now is the middle. |
-| Head (top row) | Arm Doctor holds the head's link, so there's nothing to connect: the button shows "Head connected ✓" and a click asks Arm Doctor to connect again. About 15 times a second the page sends the mood and where the eyes should look (see [head.md](head.md)) to Arm Doctor, which passes them on, whether or not the arm is following. Opened without Arm Doctor, the page connects the head with Web Bluetooth instead (Chrome lists the heads it can see, pick BunnyHead). |
+| Head (top row) | Arm Doctor holds the head's link, so this row only shows whether it's connected. The one connect button is **🔵 Connect head** in Arm Doctor's top bar. About 15 times a second the page sends the mood and where the eyes should look (see [head.md](head.md)) to Arm Doctor, which passes them on, whether or not the arm is following. Opened without Arm Doctor, the page connects the head with Web Bluetooth instead (Chrome lists the heads it can see, pick BunnyHead). |
 | Head (Setup and testing) | The head's status, Flip eyes left/right and up/down (saved in the browser), test buttons (Happy, Surprised, Sleepy, Centre) and an ear check (Ears 0 / 5 / 10 / 15). A test pauses the camera's lines for 6 s. |
 | React to poses (options of modes 1–3) | Turns pose reactions on or off (off at first, saved in the browser). See **Pose reactions** below. |
 | Poses (Setup and testing) | Arm pose: Reach (its right / its left), Hide, Mantis facing you, Stretch up. Each moves to one reaction pose and holds it, like Pose check. Also shows the numbers the recogniser sees, for tuning. |

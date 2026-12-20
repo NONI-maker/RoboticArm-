@@ -763,6 +763,9 @@ td.ok{color:var(--ok);font-weight:600}td.bad{color:var(--bad);font-weight:700}td
 .res{font-size:13.5px;color:var(--mute)}.spin{display:inline-block;width:14px;height:14px;border:2px solid #bbb;border-top-color:var(--accent);border-radius:50%;animation:s 0.8s linear infinite;vertical-align:-2px}@keyframes s{to{transform:rotate(360deg)}}
 .nav2{display:flex;justify-content:space-between;margin-top:22px;padding-top:16px;border-top:1px solid var(--line)}
 pre{background:#f6f5f2;border-radius:10px;padding:12px;white-space:pre-wrap;font-size:13px}
+#followMode iframe{display:block;width:100%;height:1400px;border:0;background:#ecebe6}
+#followMode.away{display:block!important;position:fixed;left:-20000px;top:0;width:1200px;height:900px;overflow:hidden}
+.hdbtn{background:#2b2a27;color:#fff;border:1px solid #2f6fdf;border-radius:8px;padding:6px 12px;font-weight:600}.hdbtn.ok{background:var(--ok);border-color:var(--ok)}.hdbtn.bad{border-color:var(--bad)}
 .tabs{display:inline-flex;background:#2b2a27;border-radius:9px;padding:3px}.tabs button{background:transparent;border:0;color:#bbb;padding:6px 14px;border-radius:7px}.tabs button.on{background:#fff;color:#1d1c1a;font-weight:600}
 #buildMode .bimg{width:100%;border-radius:12px;background:#f1efea;margin:4px 0 14px;max-height:420px;object-fit:contain}
 .blist{margin:6px 0;padding:0;list-style:none}.blist li{display:flex;gap:12px;align-items:flex-start;padding:9px 0;border-bottom:1px solid var(--line)}.blist li:last-child{border:0}
@@ -779,11 +782,11 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
 @media(max-width:760px){main{grid-template-columns:1fr}nav{position:static}.chips{grid-template-columns:repeat(2,1fr)}}
 </style></head><body>
 <header>
-  <h1>🐰 Bunny Arm</h1><span class="tabs"><button data-mode="build" class="on">Build</button><button data-mode="check">Check</button><button data-mode="move">Move</button></span>
+  <h1>🐰 Bunny Arm</h1><span class="tabs"><button data-mode="build" class="on">Build</button><button data-mode="check">Check</button><button data-mode="move">Move</button><button data-mode="follow">Follow</button></span>
   <label>Port <select id="port"></select></label><button id="refreshPorts" style="background:#2b2a27;color:#fff;border-color:#555">↻</button>
-  <span id="conn" class="pill">not checked</span><span id="hdPill" class="pill" title="The head's Bluetooth link, held by Arm Doctor">head …</span>
+  <span id="conn" class="pill">not checked</span><button id="hdBtn" class="hdbtn" title="The head's Bluetooth link. Arm Doctor keeps it up by itself; press to connect it again.">🔵 Connect head</button>
   <a href="/model" target="_blank" style="color:#fff;text-decoration:none;border:1px solid #555;border-radius:8px;padding:6px 12px">3D model ↗</a>
-  <a href="/follow/" target="_blank" style="color:#fff;text-decoration:none;border:1px solid #555;border-radius:8px;padding:6px 12px">Follow ↗</a><span class="sp"></span>
+<span class="sp"></span>
   <button id="lockAll" title="Locks every joint where it is now (40% torque)" style="background:#2b2a27;color:#fff;border-color:#555">🔒 Lock all</button><button class="danger" id="estop" title="Turns torque off on J1-J4">■ Torque OFF</button>
 </header>
 <main id="buildMode">
@@ -801,7 +804,7 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
 <section id="headRange">
   <h2>Head safe range</h2>
   <p class="lead">J5 (head roll) and the ears are small servos that can't report where they are, so you step them with the buttons instead of moving them by hand. Find both ends and the middle, then Save: the head keeps the range (even after power-off) and never goes past it. Arm Doctor connects to the head by itself, and the Follow page can stay open: its camera leaves the head alone for a few seconds after each step.</p>
-  <div class="row"><span class="res">Head:</span><span id="hdStat" class="res">looking for BunnyHead…</span><button id="hdConnect" title="Drops the head's Bluetooth link and connects again">Reconnect</button></div>
+  <div class="row"><span class="res">Head:</span><span id="hdStat" class="res">looking for BunnyHead…</span><span class="res">(🔵 head button in the top bar to connect again)</span></div>
   <table><thead><tr><th>Joint</th><th style="width:34%">Servo (0 … 180°)</th><th>Now</th><th>Step</th><th>Set</th><th>Saved</th></tr></thead><tbody id="hdRows"></tbody></table>
   <div class="row"><button class="pri" id="hdSave" disabled>Save head range</button><button id="hdTest" disabled>Test: end, straight, other end</button><button id="hdCancel" disabled>Cancel (back to saved)</button></div>
   <div id="hdMsg"></div>
@@ -823,6 +826,7 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
   <div id="playMsg"></div>
 </section>
 </main>
+<div id="followMode" style="display:none"></div>
 <main id="checkMode" style="display:none">
 <nav><ol id="steps"></ol></nav>
 <div>
@@ -1127,7 +1131,23 @@ async function runAct(btn){const[k,j]=btn.dataset.act.split(":"),s=B[BS.cur],a=(
    else if(a.a=="check"){const d=await api("status");if(d.error)return say("bad",d.error);const r=d.rows[a.j];if(!r)return say("bad",`${NAME[a.j]} doesn't answer.`);
      const off=r.pos-2048;say(Math.abs(off)<=15?"ok":"bad",Math.abs(off)<=15?`${NAME[a.j]} at ${r.pos} (${off>=0?"+":""}${off}). Horn is on centre ✓`:`${NAME[a.j]} at ${r.pos} (${off>=0?"+":""}${off}): off centre. Pull the horn, press "Centre" again, refit.`)}
   }catch(e){say("bad",String(e))}}
-function setMode(m){$$(".tabs button").forEach(b=>b.classList.toggle("on",b.dataset.mode==m));$("#buildMode").style.display=m=="build"?"":"none";$("#checkMode").style.display=m=="check"?"":"none";$("#moveMode").style.display=m=="move"?"block":"none";if(m=="move")files();try{localStorage.setItem("bunnymode",m)}catch(e){}window.scrollTo(0,0)}
+function setMode(m){$$(".tabs button").forEach(b=>b.classList.toggle("on",b.dataset.mode==m));$("#buildMode").style.display=m=="build"?"":"none";$("#checkMode").style.display=m=="check"?"":"none";$("#moveMode").style.display=m=="move"?"block":"none";if(m=="move")files();followShow(m=="follow");try{localStorage.setItem("bunnymode",m)}catch(e){}window.scrollTo(0,0)}
+// ================= FOLLOW TAB: the camera page (/follow/) inside this page =================
+// Loaded the first time you open the tab. Switching to another tab keeps it running (camera, arm and head carry on,
+// and the other tabs say "Busy with follow" while the arm follows): ■ Torque OFF in the top bar always stops it.
+function followFrame(){return $("#followMode iframe")}
+function followShow(on){
+  const box=$("#followMode");let f=followFrame();
+  if(on&&!f){f=document.createElement("iframe");f.src="/follow/";f.title="Follow";f.allow="camera; microphone; serial; bluetooth";box.appendChild(f)}
+  box.style.display=on?"block":"none";box.classList.toggle("away",!on&&!!f);
+  if(on&&f)setTimeout(()=>{try{f.focus()}catch(e){}},50);            // the Follow page's keys (c, m, w, space…) work straight away
+}
+setInterval(()=>{const f=followFrame();if(!f||$("#followMode").classList.contains("away"))return;   // the tab is as tall as the Follow page, no inner scrollbar
+  try{const h=f.contentDocument.documentElement.scrollHeight;if(h>200&&Math.abs(h-f.offsetHeight)>4)f.style.height=h+"px"}catch(e){}},500);
+document.addEventListener("keydown",e=>{                              // space on this page while Follow is showing: the Follow page's Torque OFF
+  if(e.key!==" "||$("#followMode").style.display!=="block"||$("#followMode").classList.contains("away"))return;
+  if(["INPUT","SELECT","TEXTAREA","BUTTON"].includes(document.activeElement.tagName))return;
+  const w=followFrame()&&followFrame().contentWindow;if(w&&w.torqueOff){e.preventDefault();w.torqueOff()}});
 $$(".tabs button").forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
 
 // ================= MOVE MODE =================
@@ -1174,12 +1194,12 @@ function hdStat(t){$("#hdStat").textContent=t}
 function hdShow(d){                          // Arm Doctor's head status, on this tab and in the top bar
   const was=HD.on;HD.on=!!d.connected;
   const t=HD.on?`connected (Bluetooth)${d.boot?" · last start: "+d.boot:""}${d.drops?" · dropped "+d.drops+"×":""}`:(d.head_error||"looking for BunnyHead…");
-  hdStat(t);const p=$("#hdPill");if(p){p.className="pill "+(HD.on?"ok":d.head=="no-bleak"?"bad":"");p.textContent=HD.on?"head ✓":"head …";p.title=t}
+  hdStat(t);const p=$("#hdBtn");if(p){p.className="hdbtn "+(HD.on?"ok":d.head=="no-bleak"?"bad":"");p.textContent=HD.on?"🔵 Head connected ✓":d.head=="connecting"?"🔵 Head: connecting…":"🔵 Connect head";p.title=t+(HD.on?"  (press to connect again)":"")}
   if(HD.on&&!was&&!HD.saved)hdRead();
   if(HD.on!==was)drawHead();
 }
 async function hdPoll(){if(HD.polling)return;HD.polling=true;try{hdShow(await api("head_status"))}catch(e){hdStat("Arm Doctor isn't answering")}finally{HD.polling=false}}
-async function hdConnect(){hdStat("reconnecting…");try{hdShow(await api("head_reconnect"))}catch(e){}}
+async function hdConnect(){hdStat("connecting…");$("#hdBtn").textContent="🔵 Head: connecting…";try{hdShow(await api("head_reconnect"))}catch(e){}}
 async function hdSend(line,expect){
   if(!HD.on)return null;
   try{const d=await api("head_send",{line,expect,hold:HD_HOLD});hdShow(d);
@@ -1242,7 +1262,7 @@ async function hdTest(){
   HD.now={roll:r.zero,ears:HD.saved.ears.zero};drawHead();msg("#hdMsg","ok","Test done. If it went past where it should, step it again and Save.");
 }
 async function hdCancel(){HD.set={roll:{...HD.saved.roll},ears:{...HD.saved.ears}};HD.now={roll:HD.saved.roll.zero,ears:HD.saved.ears.zero};await hdSend("CENTER","ok");drawHead();msg("#hdMsg","","")}
-$("#hdConnect").onclick=hdConnect;$("#hdSave").onclick=hdSave;$("#hdTest").onclick=hdTest;$("#hdCancel").onclick=hdCancel;
+$("#hdBtn").onclick=hdConnect;$("#hdSave").onclick=hdSave;$("#hdTest").onclick=hdTest;$("#hdCancel").onclick=hdCancel;
 drawHead();hdPoll();setInterval(hdPoll,1500);
 </script></body></html>"""
 

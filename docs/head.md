@@ -115,7 +115,7 @@ If the head won't connect: power it from the arm (12 V on), close any phone app 
 
 Arm Doctor → Move → **Head safe range**. The Follow page can stay open: each step holds its camera lines for 8 s.
 
-1. Wait for the head line to say connected (Arm Doctor connects it by itself; Reconnect if it doesn't).
+1. Wait for the head line to say connected (Arm Doctor connects it by itself; press 🔵 Connect head in the top bar if it doesn't).
 2. J5: step it (◀ 10 / ◀ 2 / 2 ▶ / 10 ▶) to one end and press **One end**, to the other end and press **Other end**, to straight and press **Straight**. Stop before the head lead pulls or anything touches.
 3. Ears: step to closed and press **Closed**, to the widest safe spread and press **Widest**.
 4. **Save head range**. The head keeps it in its flash and never goes past it; **Test** runs end, straight, other end, then the ears.

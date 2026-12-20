@@ -1134,7 +1134,8 @@ function armControls() {
   DEMO.ui.btn = btn('✦ Play demo', bar, demoButton, 'demo');
   btn('Stop (back to facing you)', bar, stopFollow);
   btn('■ Torque OFF (space)', bar, torqueOff, 'stop');
-  HEAD.ui.btn = btn('Head: connecting…', bar, connectHead, 'head');   // Arm Doctor connects the head; the button only asks it to try again
+  HEAD.ui.btn = SERVER ? el('span', 'muted', bar, 'Head: …')           // Arm Doctor holds the head: its 🔵 button in the top bar is the only connect button
+    : btn('Connect head (Bluetooth)', bar, connectHead, 'head');
 
   // 2. mode: five cards in three groups, then the settings for the chosen mode
   const box = el('section', 'box');
@@ -1518,7 +1519,7 @@ function headStatus(now) {
 function headUi(now) {                 // the button and the Setup row, a few times a second
   if (!HEAD.ui.btn || now - (HEAD.ui.t || 0) < 0.3) return;
   HEAD.ui.t = now;
-  const label = SERVER ? (HEAD.on ? 'Head connected ✓' : 'Head: connecting… (click to retry)')
+  const label = SERVER ? (HEAD.on ? 'Head connected ✓' : 'Head: not connected (🔵 Connect head in Arm Doctor\'s top bar)')
     : HEAD.on ? 'Head connected ✓' : HEAD.dev ? 'Head: reconnecting…' : 'Connect head (Bluetooth)';
   if (HEAD.ui.btn.html() !== label) HEAD.ui.btn.html(label);
   HEAD.ui.btn.elt.classList.toggle('on', HEAD.on);
