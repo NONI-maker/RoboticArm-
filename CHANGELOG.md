@@ -4,6 +4,8 @@ Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 
 ## One link to the head (branch `experiments`, December 2026)
 
+- Arm Doctor starts even when it wrongly thought an old copy was running (a Windows system proxy or a timeout made it refuse with nothing open). A copy that really is left running is closed, and ended if it won't close, only when its command line is `arm_doctor.py`. Closing Arm Doctor can't hang in the background any more.
+- **Connections** menu: version, what holds the servo adapter, other copies still running (**End it**), **Check for update** / **Update and restart** (needs git, or GitHub Desktop's own copy, which it finds), and **Restart**. `ARM_DOCTOR.bat` and `.command` start Arm Doctor again after a restart.
 - Arm Doctor now holds the head's Bluetooth link itself (`software/head_link.py`, Python `bleak`). It finds BunnyHead when it starts, pings it every 2 s, and connects again by itself when the link drops or the head goes quiet for 7 s (for example after a brownout restart).
 - The Follow page and the Move tab no longer connect the head. They send their lines to Arm Doctor (`/api/head_status`, `/api/head_send`, `/api/head_reconnect`), so both can be open at once and a page reload changes nothing. The head's button only asks Arm Doctor to connect again.
 - Arm Doctor's top bar shows the head's link next to the arm's. The Move tab's head line shows the head's last start reason (`brownout` = the servos pulled its power down) and how often the link dropped.

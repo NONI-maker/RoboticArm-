@@ -263,7 +263,7 @@ def stop_worker(timeout=3):
 def start_worker(mode, port, target, **kw):
     if busy(): raise BusError(f"Busy with {W['mode']}. Press Stop first.")
     b = open_bus(port)
-    W.update(mode=mode, t0=time.time(), pos={}, lo={}, hi={}, wrap={}, rows=[], msg="", error=None, done=False)
+    W.update(mode=mode, port=port, t0=time.time(), pos={}, lo={}, hi={}, wrap={}, rows=[], msg="", error=None, done=False)
     W["stop"].clear()
     def run():
         try:
@@ -739,7 +739,7 @@ def act_release_all(q):
 
 
 def act_hello(q):
-    return {"app": "arm-doctor", "pid": os.getpid(), "demo": DEMO}
+    return {"app": "arm-doctor", "pid": os.getpid(), "demo": DEMO, "started": STARTED}
 
 
 _CLEANED = threading.Event()
@@ -766,6 +766,149 @@ def shutdown(code=0):
 def act_quit(q):
     threading.Timer(0.3, shutdown).start()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- what's running, restart, update
+RESTART_CODE = 3                 # ARM_DOCTOR.bat / .command start Arm Doctor again when it exits with this
+STARTED = time.time()
+REPO = os.path.dirname(HERE)
+
+
+def _git_head():
+    """Branch and commit of this copy, read from .git (no git program needed)."""
+    g = os.path.join(REPO, ".git")
+    try:
+        head = open(os.path.join(g, "HEAD")).read().strip()
+        if not head.startswith("ref: "): return {"branch": "(detached)", "commit": head[:7]}
+        ref = head[5:]; branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        f = os.path.join(g, *ref.split("/"))
+        if os.path.exists(f): return {"branch": branch, "commit": open(f).read().strip()[:7]}
+        for line in open(os.path.join(g, "packed-refs")):
+            w = line.split()
+            if len(w) == 2 and w[1] == ref: return {"branch": branch, "commit": w[0][:7]}
+        return {"branch": branch, "commit": "?"}
+    except Exception:
+        return {"branch": "", "commit": ""}
+
+
+def find_git():
+    """git on the PATH, or the copy GitHub Desktop carries with it."""
+    import glob, shutil
+    g = shutil.which("git")
+    if g: return g
+    cands = []
+    if os.name == "nt":
+        cands = glob.glob(os.path.join(os.environ.get("LOCALAPPDATA", ""), "GitHubDesktop", "app-*", "resources", "app", "git", "cmd", "git.exe"))
+        cands.sort(key=lambda c: [int(x) if x.isdigit() else 0 for x in os.path.basename(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.dirname(c)))))).replace("app-", "").split(".")])
+    else:
+        cands = glob.glob("/Applications/GitHub Desktop.app/Contents/Resources/app/git/bin/git")
+    return cands[-1] if cands else None
+
+
+def _git(*args, timeout=60):
+    import subprocess
+    g = find_git()
+    if not g: return None, "git not found"
+    flags = {"creationflags": 0x08000000} if os.name == "nt" else {}
+    try:
+        r = subprocess.run([g, "-C", REPO, *args], capture_output=True, text=True, errors="replace", timeout=timeout, **flags)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except Exception as e:
+        return 1, str(e)
+
+
+def _arm_procs():
+    """Other Arm Doctors (and desk_arm_bus.py) running on this laptop: [{pid, name, cmd}]."""
+    me, out = os.getpid(), []
+    if os.name == "nt":
+        raw = _quiet(["powershell", "-NoProfile", "-Command",
+                      "Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -match "
+                      "'arm_doctor|desk_arm_bus' } | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"])
+        try:
+            rows = json.loads(raw) if raw.strip() else []
+            rows = rows if isinstance(rows, list) else [rows]
+            out = [{"pid": int(r["ProcessId"]), "name": r.get("Name", ""), "cmd": r.get("CommandLine") or ""} for r in rows]
+        except Exception:
+            out = []
+    else:
+        for line in _quiet(["ps", "-eo", "pid=,args="]).splitlines():
+            pid, _, cmd = line.strip().partition(" ")
+            exe = os.path.basename(cmd.split()[0]).lower() if cmd.split() else ""
+            if pid.isdigit() and "python" in exe and ("arm_doctor" in cmd or "desk_arm_bus" in cmd):
+                out.append({"pid": int(pid), "name": "python", "cmd": cmd})
+    return [p for p in out if p["pid"] != me and p["pid"] != os.getppid()]
+
+
+def _port_state(dev):
+    """Who has an arm port: Arm Doctor's own job, free, or another program (a quick open and close tells)."""
+    if busy() and W.get("port") == dev: return f"used by this Arm Doctor ({W['mode']})"
+    if DEMO: return "free"
+    try:
+        import serial
+        sp = serial.Serial(); sp.port = dev; sp.baudrate = 1000000; sp.dtr = False; sp.rts = False; sp.open(); sp.close()
+        return "free"
+    except Exception as e:
+        return "held by another program" if any(k in str(e).lower() for k in ("access", "denied", "busy", "permission")) else "can't open: " + str(e)[:60]
+
+
+def act_running(q):
+    ports = [dict(p, state=_port_state(p["device"]) if p["kind"] == "arm" else "") for p in act_ports({})["ports"]]
+    h = head_link.get(DEMO).status()
+    return {"pid": os.getpid(), "started": time.strftime("%H:%M", time.localtime(STARTED)), "version": _git_head(),
+            "demo": DEMO, "job": W["mode"] if busy() else None, "ports": ports,
+            "head": {"connected": h.get("connected"), "picked": h.get("picked"), "address": h.get("address")},
+            "others": _arm_procs(), "git": bool(find_git())}
+
+
+def act_end_process(q):
+    """End another Arm Doctor (or desk_arm_bus.py) that's still running: only one from _arm_procs, never anything else."""
+    pid = int(q.get("pid", 0))
+    if pid not in [p["pid"] for p in _arm_procs()]: raise BusError("That isn't an Arm Doctor that's running now.")
+    _proc_kill(pid); time.sleep(0.5)
+    return act_running({})
+
+
+def act_restart(q):
+    """Let go of the arm and the head, close, and start again (the launcher's loop starts it; otherwise it starts itself)."""
+    def go():
+        if os.environ.get("ARM_DOCTOR_LOOP") == "1":
+            shutdown(RESTART_CODE)
+        import subprocess
+        flags = {"creationflags": 0x00000010} if os.name == "nt" else {}       # CREATE_NEW_CONSOLE
+        subprocess.Popen([sys.executable] + sys.argv, cwd=HERE, **flags)       # the new copy waits for this one to let go
+        shutdown(0)
+    threading.Timer(0.4, go).start()
+    return {"ok": True}
+
+
+def act_update_check(q):
+    """Is there something newer on GitHub for this branch? (fetch only: nothing changes yet)"""
+    v = _git_head()
+    if not find_git(): return {**v, "error": "No git on this laptop. Pull in GitHub Desktop instead, then press Restart."}
+    code, out = _git("fetch", "origin", v["branch"], timeout=60)
+    if code: return {**v, "error": "Couldn't reach GitHub: " + out[-200:]}
+    _, n = _git("rev-list", "--count", "HEAD..@{u}")
+    _, log = _git("log", "--format=%s", "-n", "8", "HEAD..@{u}")
+    _, files = _git("diff", "--name-only", "HEAD..@{u}")
+    _, dirty = _git("status", "--porcelain", "--untracked-files=no")
+    return {**v, "behind": int(n) if n.strip().isdigit() else 0, "new": [l for l in log.splitlines() if l][:8],
+            "launcher_changed": any(f.endswith(("ARM_DOCTOR.bat", "ARM_DOCTOR.command")) for f in files.splitlines()),
+            "dirty": [l[3:] for l in dirty.splitlines() if l.strip()]}
+
+
+def act_update_apply(q):
+    """Take the newer version (fast-forward only: your own changes are never overwritten), then restart."""
+    c = act_update_check(q)
+    if c.get("error"): raise BusError(c["error"])
+    if not c.get("behind"): return {**c, "ok": True, "restarting": False}
+    code, out = _git("merge", "--ff-only", "@{u}")
+    if code: raise BusError("Couldn't update: " + out[-300:] + " Use GitHub Desktop (Pull origin), then Restart.")
+    if c.get("launcher_changed"):
+        return {**c, "ok": True, "restarting": False,
+                "note": "Updated. The launcher itself changed, so close Arm Doctor and start ARM_DOCTOR.bat again this once."}
+    act_restart({})
+    return {**c, "ok": True, "restarting": True}
 
 
 # ---------------------------------------------------------------- the head's code, over its own USB cable (not Bluetooth)
@@ -974,7 +1117,9 @@ def act_follow_settings(q):
 
 ACTIONS_JOBS.update({"limits": act_limits, "recording_save": act_recording_save, "head_status": act_head_status, "head_send": act_head_send, "head_reconnect": act_head_reconnect,
                      "head_scan": act_head_scan, "head_connect": act_head_connect, "head_disconnect": act_head_disconnect,
-                     "release_all": act_release_all, "hello": act_hello, "quit": act_quit,
+                     "release_all": act_release_all, "hello": act_hello, "quit": act_quit, "running": act_running,
+                     "end_process": act_end_process, "restart": act_restart, "update_check": act_update_check,
+                     "update_apply": act_update_apply,
                      "fw_info": act_fw_info, "fw_upload": act_fw_upload, "fw_status": act_fw_status})
 ACTIONS_JOBS.update({"poses": act_poses, "pose_save": act_pose_save, "pose_undo": act_pose_undo, "pose_delete": act_pose_delete,
                      "link_start": act_link_start, "link_status": act_link_status})
@@ -1648,9 +1793,32 @@ function cxState(d){if(!d)return["","Head: …"];if(d.connected)return["ok","Hea
   if(d.head=="no-bleak")return["bad","Head: needs setup"];return["wait",d.head=="connecting"?"Head: connecting…":"Head: looking…"]}
 function cxButton(){const[k,t]=cxState(CX.st);$("#cxBtn").innerHTML=`<i class="dot ${k}"></i> ${t} ▾`}
 function cxUp(s){if(s<90)return s+" s";if(s<5400)return Math.round(s/60)+" min";return(s/3600).toFixed(1)+" h"}
+async function cxRun(){try{CX.run=await api("running")}catch(e){CX.run=null}if(CX.open&&!CX.busy)cxDraw()}
+function cxRestarting(){
+  document.body.innerHTML='<p style="font:16px sans-serif;padding:40px">Restarting Arm Doctor… it lets go of the arm and the head, then opens again.</p>';
+  const t0=Date.now(),was=CX.run&&CX.run.pid;
+  const iv=setInterval(async()=>{try{const h=await api("hello");if(h.pid&&h.pid!=was){clearInterval(iv);location.reload()}}catch(e){}
+    if(Date.now()-t0>40000){clearInterval(iv);document.body.innerHTML='<p style="font:16px sans-serif;padding:40px">Arm Doctor didn\'t come back. Start ARM_DOCTOR.bat again.</p>'}},1000)}
+function cxApp(){
+  const r=CX.run,u=CX.upd;let a=`<h4>Arm Doctor</h4>`;
+  if(!r)a+=`<div class="note">Checking what's running…</div>`;
+  else{const v=r.version||{};
+    a+=`<div class="note">${v.branch?`Version <b>${escA(v.branch)} · ${escA(v.commit)}</b> · `:""}running since ${escA(r.started)} (process ${r.pid})${r.demo?" · demo":""}</div>`;
+    const ap=(r.ports||[]).filter(p=>p.kind=="arm");
+    a+=ap.length?ap.map(p=>`<div class="note">Servo adapter ${escA(p.device)}: <b>${escA(p.state)}</b></div>`).join(""):`<div class="note">No servo adapter plugged in.</div>`;
+    a+=r.others.length?`<div class="why">Also running on this laptop:</div>`+r.others.map(o=>`<div class="dev"><b>${/desk_arm_bus/.test(o.cmd)?"desk_arm_bus.py":"another Arm Doctor"}<br><small>process ${o.pid}</small></b><button data-kill="${o.pid}">End it</button></div>`).join("")
+      :`<div class="note">No other Arm Doctor is running.</div>`}
+  a+=`<div class="row"><button id="cxUpd" ${CX.updBusy?"disabled":""}>${CX.updBusy?"Checking GitHub…":"Check for update"}</button><button id="cxRestart">Restart</button><button id="cxRe" title="Check again">↻</button></div>`;
+  if(u){if(u.error)a+=`<div class="why">${escA(u.error)}</div>`;
+    else if(!u.behind)a+=`<div class="note">Up to date with GitHub (${escA(u.branch)}).</div>`;
+    else{a+=`<div class="note"><b>${u.behind} new change${u.behind>1?"s":""}</b> on ${escA(u.branch)}:<br>${u.new.map(x=>"· "+escA(x)).join("<br>")}</div>`;
+      if(u.dirty&&u.dirty.length)a+=`<div class="why">Changed on this laptop: ${escA(u.dirty.join(", "))}. If the update touches the same files it stops, and nothing of yours is lost.</div>`;
+      a+=`<div class="row"><button class="pri" id="cxApply">Update and restart</button></div>`}}
+  return a+"<hr>";
+}
 function cxDraw(){
   const d=CX.st||{},[k,t]=cxState(d),who=escA(d.picked||"BunnyHead")+(d.address?` <small>${escA(d.address)}</small>`:"");
-  let h=`<h4>Head · Bluetooth</h4><div class="st"><i class="dot ${k}"></i> ${d.connected?`Connected to ${who}`:escA(t.replace("Head: ",""))}</div>`;
+  let h=cxApp()+`<h4>Head · Bluetooth</h4><div class="st"><i class="dot ${k}"></i> ${d.connected?`Connected to ${who}`:escA(t.replace("Head: ",""))}</div>`;
   if(d.connected)h+=`<div class="note">Up ${cxUp(d.up_s||0)}${d.boot?" · last start: "+escA(d.boot)+(d.boot=="brownout"?" (the servos pulled its power down)":""):""}${d.drops?" · dropped "+d.drops+"×":""}</div>`;
   else if(d.head_error)h+=`<div class="why">${escA(d.head_error)}</div>`;
   if(!d.connected&&d.head!="off"&&d.head!="no-bleak")h+=`<div class="note">Trying to connect to ${who}…</div>`;
@@ -1666,10 +1834,16 @@ function cxDraw(){
   on("cxDisc",async()=>{CX.note="";hdShow(await api("head_disconnect"))});
   on("cxScan",async()=>{CX.scanning=true;cxDraw();try{const r=await api("head_scan",{seconds:5});CX.devs=r.devices||[];CX.note=r.ok?"":(r.error||"");hdShow(r)}catch(e){CX.note="Scan failed"}CX.scanning=false;cxDraw()});
   $$("#cxPanel [data-dev]").forEach(b=>b.onclick=async()=>{const v=CX.devs[+b.dataset.dev];CX.note="";hdShow(await api("head_connect",{address:v.address,name:v.name}))});
+  on("cxUpd",async()=>{CX.updBusy=true;cxDraw();try{CX.upd=await api("update_check")}catch(e){CX.upd={error:"Arm Doctor didn't answer."}}CX.updBusy=false;cxDraw()});
+  on("cxApply",async()=>{CX.busy=true;let r;try{r=await api("update_apply")}catch(e){r={error:"Arm Doctor didn't answer."}}CX.busy=false;
+    if(r.error){CX.upd={error:r.error};cxDraw()}else if(r.restarting)cxRestarting();else{CX.upd=null;CX.note=r.note||"Up to date.";cxRun()}});
+  on("cxRestart",async()=>{if(!confirm("Restart Arm Doctor? It lets go of the arm and the head, then opens again."))return;try{await api("restart")}catch(e){}cxRestarting()});
+  on("cxRe",()=>{CX.run=null;cxDraw();cxRun()});
+  $$("#cxPanel [data-kill]").forEach(b=>b.onclick=async()=>{if(!confirm("End that copy? It stops whatever it's doing with the arm or the head."))return;try{CX.run=await api("end_process",{pid:+b.dataset.kill})}catch(e){}cxDraw()});
   on("cxRel",async()=>{const r=await api("release_all");CX.note="Released: the servo port is free and the head is disconnected.";hdShow(r)});
   on("cxQuit",async()=>{if(!confirm("Quit Arm Doctor? It lets go of the arm and the head."))return;try{await api("quit")}catch(e){}document.body.innerHTML='<p style="font:16px sans-serif;padding:40px">Arm Doctor is closed. The arm and the head are free. Start it again with ARM_DOCTOR.bat.</p>'});
 }
-$("#cxBtn").onclick=e=>{e.stopPropagation();CX.open=!CX.open;$("#cxPanel").hidden=!CX.open;if(CX.open)cxDraw()};
+$("#cxBtn").onclick=e=>{e.stopPropagation();CX.open=!CX.open;$("#cxPanel").hidden=!CX.open;if(CX.open){cxDraw();cxRun()}};
 $("#cxPanel").onclick=e=>e.stopPropagation();
 document.addEventListener("click",()=>{if(CX.open){CX.open=false;$("#cxPanel").hidden=true}});
 cxButton();
