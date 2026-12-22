@@ -4,6 +4,8 @@ Only Vb11 is kept in this repo. Older versions (Vb8–Vb10) are not included.
 
 ## One link to the head (branch `experiments`, December 2026)
 
+- Smooth motion again: live moves and recordings set each servo's speed per frame (it arrives as the next frame comes, so no stop-and-go), capped by a **Speed** choice in the Poses tab (Safe, Normal, Fast). The safe ranges and jump check are unchanged.
+- Head link: the head drops a link that's been quiet for 9 s and advertises again (Arm Doctor gives up on it at 10 s), and restarts itself if a dead link won't close in 30 s. Arm Doctor waits for Windows to let go of the old link before the next try, and Connections shows what happened (drops, failed tries, with times).
 - Arm Doctor starts even when it wrongly thought an old copy was running (a Windows system proxy or a timeout made it refuse with nothing open). A copy that really is left running is closed, and ended if it won't close, only when its command line is `arm_doctor.py`. Closing Arm Doctor can't hang in the background any more.
 - **Connections** menu: version, what holds the servo adapter, other copies still running (**End it**), **Check for update** / **Update and restart** (needs git, or GitHub Desktop's own copy, which it finds), and **Restart**. `ARM_DOCTOR.bat` and `.command` start Arm Doctor again after a restart.
 - Arm Doctor now holds the head's Bluetooth link itself (`software/head_link.py`, Python `bleak`). It finds BunnyHead when it starts, pings it every 2 s, and connects again by itself when the link drops or the head goes quiet for 7 s (for example after a brownout restart).

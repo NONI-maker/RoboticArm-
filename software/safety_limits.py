@@ -34,10 +34,14 @@ ENVELOPE_DEG = {1: (-90, 90), 2: (-90, 80), 3: (0, 155), 4: (-80, 80)}   # vb11.
 MAX_JUMP_STEPS = 1500         # a bigger step between two goals is refused (it reads as a 0/4095 crossing)
 RATE_HZ = 20                  # goals per second (follow loop, recordings)
 
-# Servo speed and acceleration Arm Doctor sets (STS3215 registers: speed in steps/s, acceleration in 100 steps/s²)
-SLOW_SPEED, SLOW_ACC = 400, 20                       # every joint, always
-FAST_JOINTS, FAST_SPEED, FAST_ACC = (1, 4), 800, 50  # base + wrist, only while a page asks for fast (the dance)
+# Servo speed and acceleration (STS3215 registers: speed in steps/s, acceleration in 100 steps/s²)
+SLOW_SPEED, SLOW_ACC = 400, 20                       # gliding to a pose or home, teaching, the first move of a recording
+FAST_JOINTS, FAST_SPEED, FAST_ACC = (1, 4), 800, 50  # base + wrist, while a page asks for fast (the dance)
 ACC_UNIT = 100                                       # steps/s² per acceleration unit (Feetech STS)
+# Live moves and recordings: each frame sets the speed that gets the servo to its goal just as the next frame comes
+# (smooth, no stop-and-go), never above the mode's cap. Pick the mode in Arm Doctor > Poses (follow_settings.json "speed_mode").
+SPEED_MODES = {"safe": (400, 30), "normal": (800, 60), "fast": (1500, 100)}   # cap (steps/s, ~35 / 70 / 130 deg/s), acceleration
+DEFAULT_SPEED_MODE = "normal"
 
 # Head (J5 roll, ears): clamped on the head, in the degrees its ROLL and EARS commands take.
 # Firmware defaults (BunnyHead.ino): roll servo 30 / 90 / 150 (= -60..60 around straight), ears 90 -> 115 (0..25).
@@ -117,12 +121,25 @@ def deg_limits(s=None):
     return out
 
 
-def speed_deg_s(i, fast=False):
-    return (FAST_SPEED if fast and i in FAST_JOINTS else SLOW_SPEED) / STEPS_PER_DEG
+def speed_mode(s=None):
+    s = s if s is not None else load_follow_settings()
+    m = s.get("speed_mode", DEFAULT_SPEED_MODE)
+    return m if m in SPEED_MODES else DEFAULT_SPEED_MODE
 
 
-def acc_deg_s2(i, fast=False):
-    return (FAST_ACC if fast and i in FAST_JOINTS else SLOW_ACC) * ACC_UNIT / STEPS_PER_DEG
+def caps(i, mode=None, fast=False):
+    """(speed cap in steps/s, acceleration register) for joint i in this mode; the dance's fast flag lifts J1/J4."""
+    spd, acc = SPEED_MODES[mode or speed_mode()]
+    if fast and i in FAST_JOINTS: spd, acc = max(spd, FAST_SPEED), max(acc, FAST_ACC)
+    return spd, acc
+
+
+def speed_deg_s(i, fast=False, mode=None):
+    return caps(i, mode, fast)[0] / STEPS_PER_DEG
+
+
+def acc_deg_s2(i, fast=False, mode=None):
+    return caps(i, mode, fast)[1] * ACC_UNIT / STEPS_PER_DEG
 
 
 def head_range(saved=None):
@@ -142,9 +159,11 @@ def summary(saved_head=None):
     return {
         "source": "software/safety_limits.py",
         "joints": {str(i): {"steps": list(lim[i]), "deg": list(deg[i]), "zero_steps": zero[i], "sign": sg[i],
-                            "envelope_deg": list(envelope(s)[i]), "max_deg_s": round(speed_deg_s(i), 1),
-                            "max_deg_s_fast": round(speed_deg_s(i, True), 1), "max_deg_s2": round(acc_deg_s2(i), 1)}
+                            "envelope_deg": list(envelope(s)[i]), "max_deg_s": round(speed_deg_s(i, mode=speed_mode(s)), 1),
+                            "max_deg_s_fast": round(speed_deg_s(i, True, speed_mode(s)), 1),
+                            "max_deg_s2": round(acc_deg_s2(i, mode=speed_mode(s)), 1)}
                    for i in JOINTS},
+        "speed_mode": speed_mode(s), "speed_modes": {k: round(v[0] / STEPS_PER_DEG) for k, v in SPEED_MODES.items()},
         "head": {k: list(v) for k, v in head_range(saved_head).items()},
         "head_saved": bool(saved_head),
         "head_speed": HEAD_SPEED,

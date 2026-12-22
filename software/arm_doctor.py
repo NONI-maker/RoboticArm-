@@ -355,13 +355,17 @@ def _play(b, rows, limit_pct, head_rows=None):
     # Plays at the same servo speed and acceleration as everything else (safety_limits.py): a recording keyed faster
     # than that is followed as fast as the safe speed allows, never faster.
     W["msg"] = "Playing…"; t0 = time.time()
+    pace = _Pace(first); prev_t = rows[0][0]
     head = head_link.get(DEMO) if head_rows else None
     hk, h_last, h_sent = 0, 0.0, {}
     for k, r in enumerate(rows):
         while time.time() - t0 < r[0] - rows[0][0]:
             if W["stop"].is_set(): return
             time.sleep(0.003)
-        for i, p in zip(JOINTS, r[1:]): b.goal_nowait(i, clamp(i, p))
+        dt = max(0.02, r[0] - prev_t) if k else 0.05; prev_t = r[0]
+        goals = {i: clamp(i, p) for i, p in zip(JOINTS, r[1:])}
+        speeds, accs = pace.plan(goals, 1.0 / dt)                 # same smooth per-frame speed as live moves
+        _send_goals(b, goals, speeds, accs); pace.tick(dt)
         if k % 4 == 0: W["pos"] = dict(zip(JOINTS, r[1:]))
         if head and time.time() - h_last >= 0.2:        # head roll / ears: at most 5 lines a second, only when they change
             el = time.time() - t0
@@ -520,16 +524,48 @@ F = {"target": {}, "t": 0.0, "end": False, "sent": {}, "temp": {}, "refused": 0,
 GUESS_J4 = 15                 # deg: until the wrist's direction is checked, it only nods this far
 
 
-def _send_goals(b, goals):
+def _send_goals(b, goals, speeds=None, accs=None):
     """All goals in one broadcast packet. Servos don't answer a broadcast, so no reply is left waiting in the port
-    (a reply nobody reads gets mistaken for the next reading's answer: that was the IndexError)."""
+    (a reply nobody reads gets mistaken for the next reading's answer: that was the IndexError).
+    With speeds: acceleration, goal, time (0) and speed go together for each servo (registers 41-47)."""
     if not goals: return
     if DEMO:
         for i, p in goals.items(): b.goal_nowait(i, p)
         return
-    gw = scs.GroupSyncWrite(b.ph, b.pk, ADDR_GOAL, 2)
-    for i, p in goals.items(): gw.addParam(i, [scs.SCS_LOBYTE(p), scs.SCS_HIBYTE(p)])
+    if speeds:
+        gw = scs.GroupSyncWrite(b.ph, b.pk, ADDR_ACC, 7)
+        for i, p in goals.items():
+            v = int(speeds.get(i, SLOW_SPEED)); a = int((accs or {}).get(i, SLOW_ACC))
+            gw.addParam(i, [a, scs.SCS_LOBYTE(p), scs.SCS_HIBYTE(p), 0, 0, scs.SCS_LOBYTE(v), scs.SCS_HIBYTE(v)])
+    else:
+        gw = scs.GroupSyncWrite(b.ph, b.pk, ADDR_GOAL, 2)
+        for i, p in goals.items(): gw.addParam(i, [scs.SCS_LOBYTE(p), scs.SCS_HIBYTE(p)])
     gw.txPacket()
+
+
+class _Pace:
+    """Per-frame servo speeds for smooth live moves: each servo gets the speed that brings it to its new goal about
+    when the next goal comes, so it never races ahead and stops (the stop-and-go look). Never above the mode's cap.
+    It keeps a guess of where each servo is (resynced from real readings)."""
+    def __init__(self, pos):
+        self.est = {i: float(p) for i, p in pos.items()}; self.goal = dict(pos); self.spd = {i: SLOW_SPEED for i in pos}
+
+    def plan(self, goals, hz, fast=False):
+        mode = safety_limits.speed_mode(); speeds, accs = {}, {}
+        for i, p in goals.items():
+            cap, acc = safety_limits.caps(i, mode, fast)
+            need = abs(p - self.est.get(i, p)) * hz * 1.15 + 30
+            speeds[i] = int(max(50, min(cap, need))); accs[i] = acc
+        self.goal.update(goals); self.spd.update(speeds)
+        return speeds, accs
+
+    def tick(self, dt):
+        for i, g in self.goal.items():
+            e = self.est.get(i, g); m = self.spd.get(i, SLOW_SPEED) * dt
+            self.est[i] = e + max(-m, min(m, g - e))
+
+    def sync(self, pos):
+        for i, p in (pos or {}).items(): self.est[i] = float(p)
 
 
 def _read_safe(b):
@@ -546,7 +582,7 @@ def _read_safe(b):
 def _glide(b, goals, what):
     """Send every joint to its goal at the slow speed and wait until it's there (8 s at most)."""
     W["msg"] = what
-    for i in FAST_JOINTS:                                       # in case the happy dance had sped them up
+    for i in goals:                                             # live moves set a speed per frame: glide at the slow one
         b.w(i, ADDR_ACC, SLOW_ACC); b.w(i, ADDR_SPEED, SLOW_SPEED, 2)
     for i, p in goals.items(): b.w(i, ADDR_GOAL, p, 2)
     t = time.time()
@@ -577,10 +613,10 @@ def _follow(b, limit_pct=40):
     home = {i: clamp(i, zero[i]) for i in JOINTS}               # base facing you, the rest straight up
     if not _glide(b, home, "Moving slowly to face you…"): return
     sent = dict(home); F.update(sent=sent, refused=0, clamped={})
+    pace = _Pace(home)
     W["msg"] = "Following"
     last_read = last_temp = 0.0
     bad = 0                                                     # readings in a row that came back garbled
-    fast = False                                                # base + wrist at FAST_SPEED right now?
     while not W["stop"].is_set():
         t0 = time.time()
         if F["end"]:
@@ -603,13 +639,10 @@ def _follow(b, limit_pct=40):
                 if abs(p - raw) > 2: F["clamped"][i] = F["clamped"].get(i, 0) + 1   # asked past the safe range: held at its edge
                 if abs(p - sent[i]) > 1500: F["refused"] += 1; continue    # same rule as playback
                 if p != sent[i]: out[i] = p
-            _send_goals(b, out); sent.update(out)
-        want_fast = F["fast"] and age <= HOLD_AFTER
-        if want_fast != fast:                                   # the dance starts or ends: base + wrist speed up / back
-            for i in FAST_JOINTS:
-                b.w(i, ADDR_ACC, FAST_ACC if want_fast else SLOW_ACC)
-                b.w(i, ADDR_SPEED, FAST_SPEED if want_fast else SLOW_SPEED, 2)
-            fast = want_fast
+            if out:
+                speeds, accs = pace.plan(out, FOLLOW_HZ, fast=F["fast"])   # speed per frame: smooth, capped by the speed mode
+                _send_goals(b, out, speeds, accs); sent.update(out)
+        pace.tick(1.0 / FOLLOW_HZ)
         if t0 - last_read > 0.25:
             pos = _read_safe(b); last_read = t0
             if pos is None:
@@ -618,7 +651,7 @@ def _follow(b, limit_pct=40):
                     W["error"] = "The servos' answers keep coming back garbled. Check the cables. Torque turned off."
                     W["stop"].set(); return
             else:
-                bad = 0; W["pos"] = pos
+                bad = 0; W["pos"] = pos; pace.sync(pos)
         if t0 - last_temp > 2:
             for i in JOINTS:
                 try:
@@ -1098,6 +1131,17 @@ def act_link_start(q):
     return act_follow_start(q)
 
 
+def act_speed_mode(q):
+    """safe / normal / fast: the speed cap for live moves and recordings (follow_settings.json "speed_mode")."""
+    s = load_follow_settings()
+    m = q.get("mode")
+    if m:
+        if m not in safety_limits.SPEED_MODES: raise BusError("Speed is safe, normal or fast.")
+        s["speed_mode"] = m
+        with open(FOLLOW_SETTINGS, "w") as f: json.dump(s, f, indent=2)
+    return {"mode": safety_limits.speed_mode(s), "modes": {k: round(v[0] / STEPS_PER_DEG) for k, v in safety_limits.SPEED_MODES.items()}}
+
+
 def act_link_status(q):
     return {"following": busy() and W["mode"] == "follow", "source": F["src"], "age": round(time.time() - F["src_t"], 1),
             "msg": W["msg"], "error": W["error"], "clamped": {str(k): v for k, v in F["clamped"].items()}, "refused": F["refused"]}
@@ -1115,7 +1159,7 @@ def act_follow_settings(q):
     return {"sign": s["sign"], "limits": {str(k): v for k, v in lim.items()}, "front": follow_zero(s)[1]}
 
 
-ACTIONS_JOBS.update({"limits": act_limits, "recording_save": act_recording_save, "head_status": act_head_status, "head_send": act_head_send, "head_reconnect": act_head_reconnect,
+ACTIONS_JOBS.update({"speed_mode": act_speed_mode, "limits": act_limits, "recording_save": act_recording_save, "head_status": act_head_status, "head_send": act_head_send, "head_reconnect": act_head_reconnect,
                      "head_scan": act_head_scan, "head_connect": act_head_connect, "head_disconnect": act_head_disconnect,
                      "release_all": act_release_all, "hello": act_hello, "quit": act_quit, "running": act_running,
                      "end_process": act_end_process, "restart": act_restart, "update_check": act_update_check,
@@ -1310,6 +1354,7 @@ input[type=text]{font:inherit;padding:7px 10px;border:1px solid var(--line);bord
   <h2>Poses</h2>
   <p class="lead">Press <b>Go</b> and the arm glides there (into and out of Fold through Bunny). <b>Teach</b> turns the torque off so you can set the pose by hand, then saves what the arm reads, over that pose or as a new one. Every move goes through Arm Doctor's safety: each joint stays inside its saved safe range (anything past it is held at the edge and shown here), the servos' own speed and acceleration limits, and the watchdog. A taught pose outside the safe range is refused.</p>
   <table><thead><tr><th>Pose</th><th>J1 · J2 · J3 · J4 (°)</th><th></th></tr></thead><tbody id="pzRows"></tbody></table>
+  <div class="row"><label>Speed <select id="pzSpeed"><option value="safe">Safe (up to ~35°/s)</option><option value="normal">Normal (up to ~70°/s)</option><option value="fast">Fast (up to ~130°/s)</option></select></label><span class="res">for poses, animations, dance, Blender and the Follow tab. Every move stays inside the safe ranges.</span></div>
   <div class="row"><button id="pzNew">+ Teach a new pose</button><button id="pzRelease">Stop (glide upright and hold)</button><span id="pzState" class="res"></span></div>
   <div id="pzTeach" hidden style="margin-top:10px;padding:12px;border:2px solid var(--warn,#e0a020);border-radius:10px">
     <b>Teach mode: torque is off and the arm is limp. Hold it.</b> Set the pose by hand, then save. <span id="pzTeachName"></span>
@@ -1822,6 +1867,7 @@ function cxDraw(){
   if(d.connected)h+=`<div class="note">Up ${cxUp(d.up_s||0)}${d.boot?" · last start: "+escA(d.boot)+(d.boot=="brownout"?" (the servos pulled its power down)":""):""}${d.drops?" · dropped "+d.drops+"×":""}</div>`;
   else if(d.head_error)h+=`<div class="why">${escA(d.head_error)}</div>`;
   if(!d.connected&&d.head!="off"&&d.head!="no-bleak")h+=`<div class="note">Trying to connect to ${who}…</div>`;
+  if(d.history&&d.history.length)h+=`<details><summary class="note">What happened (${d.history.length})</summary><div class="note">${d.history.slice(-6).reverse().map(escA).join("<br>")}</div></details>`;
   h+=`<div class="row">${d.connected||d.want?`<button id="cxDisc">Disconnect</button>`:`<button class="pri" id="cxConn">Connect</button>`}<button id="cxScan" ${CX.scanning?"disabled":""}>${CX.scanning?"Scanning… (5 s)":"Scan for heads"}</button></div>`;
   if(CX.devs){h+=CX.devs.length?CX.devs.map((v,i)=>`<div class="dev"><b>${escA(v.name)}${v.head?"":" <small>(not a head?)</small>"}<br><small>${escA(v.address)}${v.rssi!=null?" · signal "+v.rssi+" dBm":""}</small></b>${d.address==v.address&&d.connected?"<small>connected</small>":`<button data-dev="${i}" ${v.head?'class="pri"':""}>Connect</button>`}</div>`).join("")
     :`<div class="why">No heads found. Is the head powered (the arm's 12 V on)? If another program or a Chrome tab holds it, it may not show up: close those and scan again.</div>`}
@@ -1882,7 +1928,10 @@ function pzSafety(d,box){
   const c=d.clamped||{},n=Object.entries(c).filter(([k,v])=>v>0);
   if(n.length&&JSON.stringify(c)!==JSON.stringify(PZ.clamped)){PZ.clamped=c;msg(box,"warn","Held at the safe range edge: "+n.map(([k,v])=>`J${k} (${v}×)`).join(", ")+". That joint can't go further than its saved safe range.")}
 }
+const PZ_GO={safe:25,normal:45,fast:80};       // °/s at most for Go, by speed mode
+$("#pzSpeed").onchange=async e=>{try{const r=await api("speed_mode",{mode:e.target.value});PZ.mode=r.mode}catch(x){}};
 async function pzLoad(){
+  try{const m=await api("speed_mode");PZ.mode=m.mode;$("#pzSpeed").value=m.mode}catch(e){}
   try{const d=await api("poses");PZ.poses=d.poses||{}}catch(e){}
   try{const f=await api("follow_settings");PZ.sign=f.sign||{};PZ.front=f.front||3091}catch(e){}
   try{const r=await api("files");$("#pzRec").innerHTML=(r.recordings||[]).map(n=>`<option>${escA(n)}</option>`).join("")||"<option value=''>no recordings yet</option>"}catch(e){}
@@ -1915,7 +1964,7 @@ async function pzGo(name,box="#pzMsg"){
   const legs=(foldish(goal)||foldish(from))&&name!=="bunny"&&PZ.poses.bunny?[{...PZ.poses.bunny.q,q1:from.q1},goal]:[goal];
   const tok={};PZ.anim=tok;$("#pzState").textContent="moving to "+name+"…";
   for(const to of legs){
-    const T=Math.max(0.8,Math.max(...QK.map(k=>Math.abs(to[k]-from[k])))/25);       // about 25°/s at most, eased in and out
+    const T=Math.max(0.8,Math.max(...QK.map(k=>Math.abs(to[k]-from[k])))/(PZ_GO[PZ.mode]||45));   // the speed mode's pace at most, eased in and out
     const t0=performance.now();
     while(PZ.anim===tok){const u=Math.min(1,(performance.now()-t0)/1000/T),e=u*u*(3-2*u),q={};for(const k of QK)q[k]=from[k]+(to[k]-from[k])*e;
       const d=await pzFrame(q,"poses",false,box);if(d.busy_with||d.error||!d.following){PZ.anim=null;$("#pzState").textContent="";return}

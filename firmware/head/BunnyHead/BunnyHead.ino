@@ -362,13 +362,16 @@ QueueHandle_t bleLines;                 // whole lines from Bluetooth, handed to
 struct BleLine { char s[128]; };
 bool fromBle = false;                   // the command being handled came over Bluetooth
 volatile unsigned long bleLastRx = 0;   // when the last Bluetooth write arrived (Arm Doctor pings every 2 s)
-const unsigned long BLE_QUIET = 15000;  // ms of silence on a link: advertise again so Arm Doctor can get back in
+const unsigned long BLE_QUIET = 9000;   // ms of silence on a link: drop it and advertise again (Arm Doctor gives up after 10 s)
+const unsigned long BLE_STUCK = 30000;  // ms of silence after that with the link still "open": restart the head (clean Bluetooth)
+BLEServer *bleSrv = nullptr;
+unsigned long bleKickedAt = 0;          // when the watchdog last dropped a quiet link (0 = not since the last good line)
 
 class RxCallbacks : public BLECharacteristicCallbacks {
   String buf;                           // a line can arrive in several writes
   void onWrite(BLECharacteristic *c) {
     String v = c->getValue();
-    bleLastRx = millis();
+    bleLastRx = millis(); bleKickedAt = 0;
     for (unsigned i = 0; i < v.length(); i++) {
       char ch = v[i];
       if (ch == '\n' || ch == '\r') {
@@ -381,19 +384,35 @@ class RxCallbacks : public BLECharacteristicCallbacks {
 volatile int bleConns = 0;              // links open now. One at a time: Arm Doctor is the only program that should hold the head
 volatile bool bleAdvertising = true;
 class ServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer *s) { bleConns++; bleOn = true; bleLastRx = millis(); BLEDevice::stopAdvertising(); bleAdvertising = false; }   // one link: nobody else can latch on
-  void onDisconnect(BLEServer *s) { if (bleConns > 0) bleConns--; bleOn = bleConns > 0; BLEDevice::startAdvertising(); bleAdvertising = true; }   // ready for Arm Doctor to come back
+  void onConnect(BLEServer *s) { bleConns++; bleOn = true; bleLastRx = millis(); bleKickedAt = 0; BLEDevice::stopAdvertising(); bleAdvertising = false; }   // one link: nobody else can latch on
+  void onDisconnect(BLEServer *s) {                                    // ready for Arm Doctor to come back
+    if (bleConns > 0) bleConns--; bleOn = bleConns > 0;
+    if (!bleOn) { BLEDevice::startAdvertising(); bleAdvertising = true; }
+  }
 };
-// A link that went quiet (the laptop slept, Arm Doctor was killed, Windows kept a dead link): advertise again, so a new
-// connection can get in even if the old one never closes properly. Checked from the main loop.
+// A link that went quiet (the laptop slept, Arm Doctor was killed, Windows kept a dead link): drop it from this side and
+// advertise again, so Arm Doctor's new connection finds a free head instead of one still holding the dead link.
+// If the stack still says "connected" 30 s later, restart the head: that always clears Bluetooth. Checked from the main loop.
 void bleWatchdog(unsigned long now) {
-  if (bleOn && !bleAdvertising && now - bleLastRx > BLE_QUIET) { BLEDevice::startAdvertising(); bleAdvertising = true; Serial.println("bluetooth link quiet, advertising again"); }
+  if (!bleOn) { bleKickedAt = 0; return; }
+  if (now - bleLastRx <= BLE_QUIET) return;
+  if (!bleKickedAt) {
+    bleKickedAt = now;
+#if defined(CONFIG_BLUEDROID_ENABLED)
+    if (bleSrv && bleSrv->getConnectedCount() > 0) bleSrv->disconnect(bleSrv->getConnId());   // onDisconnect advertises again
+#endif
+    if (!bleAdvertising) { BLEDevice::startAdvertising(); bleAdvertising = true; }
+    Serial.println("bluetooth link quiet: dropped it, advertising again");
+  } else if (now - bleKickedAt > BLE_STUCK) {
+    Serial.println("bluetooth link stuck: restarting the head");
+    delay(50); ESP.restart();
+  }
 }
 void bleStart() {
   bleLines = xQueueCreate(16, sizeof(BleLine));
   BLEDevice::init(BLE_NAME);
   BLEDevice::setMTU(185);
-  BLEServer *srv = BLEDevice::createServer(); srv->setCallbacks(new ServerCallbacks());
+  BLEServer *srv = BLEDevice::createServer(); srv->setCallbacks(new ServerCallbacks()); bleSrv = srv;
   BLEService *svc = srv->createService(NUS_SERVICE);
   BLECharacteristic *rx = svc->createCharacteristic(NUS_RX, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
   rx->setCallbacks(new RxCallbacks());

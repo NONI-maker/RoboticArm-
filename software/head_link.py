@@ -21,13 +21,17 @@ NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"   # write text lines here, newli
 NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"   # the head's answers arrive here as notifications
 CHUNK = 20                                          # bytes per write: fits any Bluetooth link
 PING_EVERY = 2.0                                    # s between PINGs while connected
-SILENT_DROP = 7.0                                   # s without any answer: the link is dead (the head restarted?), connect again
-RETRY_EVERY = 2.0                                   # s before the next try; doubles after each failed try, up to RETRY_MAX
+SILENT_DROP = 10.0                                  # s without any answer: the link is dead (the head restarted?), connect again
+                                                    # (the head drops a link that's quiet for 9 s from its side, so both let go)
+RETRY_EVERY = 3.0                                   # s before the next try; doubles after each failed try, up to RETRY_MAX
 RETRY_MAX = 10.0
 CONNECT_TIMEOUT = 15.0
 CAMERA = ("E ",)                                    # camera lines: only the newest one matters, older ones are dropped
 SETTINGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "head_settings.json")
 
+TIMEOUT_HINT = ("The head drops a dead link by itself within about 10 s (new head code) and Arm Doctor keeps trying, so leave it a "
+                "moment. If it keeps failing: Windows Settings → Bluetooth & devices, remove BunnyHead if it's listed, and close "
+                "any Follow tab in Chrome that still says \"Head connected\".")
 BUSY_HINT = ("Something else is probably holding the head: an old Arm Doctor or Follow tab in Chrome that still says "
              "\"Head connected\", a second Arm Doctor window, a phone app (nRF Connect), or Windows (Settings → Bluetooth & devices: "
              "remove BunnyHead). Close those, then press Connect again.")
@@ -43,7 +47,7 @@ def _explain(e):
     s = _short(e)
     low = s.lower()
     if isinstance(e, asyncio.TimeoutError) or "timeout" in low or "timed out" in low:
-        return f"Found the head but couldn't open a link in {CONNECT_TIMEOUT:.0f} s. " + BUSY_HINT
+        return f"Found the head but couldn't open a link in {CONNECT_TIMEOUT:.0f} s. " + TIMEOUT_HINT
     if "unreachable" in low or "access" in low or "in use" in low:
         return "The head turned the link down (" + s + "). " + BUSY_HINT
     if "bluetooth" in low and ("off" in low or "not available" in low or "radio" in low or "adapter" in low):
@@ -67,6 +71,7 @@ class HeadLink:
         self.connected_at = 0.0
         self.last_heard = 0.0
         self.drops = 0
+        self.history = collections.deque(maxlen=8)  # (clock time, what happened): drops and failed tries, newest last
         self.tries = 0                              # tries since the last good link
         self.boot = ""                              # why the head last started, from STATUS ("brownout" = servos pulled its power down)
         self.links = None                           # how many Bluetooth links the head says it has
@@ -169,7 +174,7 @@ class HeadLink:
         return {"head": self.state, "connected": self.connected(), "head_error": "" if self.connected() else self._why(),
                 "reply": last[1] if last else "", "reply_age": round(now - last[0], 1) if last else None,
                 "up_s": round(now - self.connected_at) if self.connected() else 0,
-                "drops": self.drops, "tries": self.tries, "boot": self.boot, "links": self.links,
+                "drops": self.drops, "tries": self.tries, "history": [f"{t} {w}" for t, w in self.history], "boot": self.boot, "links": self.links,
                 "address": self.address, "picked": self.picked_name or (self.name if not self.address else ""), "want": self.want}
 
     def _why(self):
@@ -217,11 +222,16 @@ class HeadLink:
                 try: await asyncio.wait_for(self.wake.wait(), 1.0)
                 except asyncio.TimeoutError: pass
                 continue
+            was_up = False
             try:
-                await self._session()
+                was_up = await self._session()
             except Exception as e:
                 self.error = _explain(e)
-            if self.state == "connected": self.drops += 1
+                self._log("couldn't connect: " + _short(e)[:80])
+            if (was_up or self.state == "connected") and not self.want:
+                self._log("disconnected (you pressed Disconnect)")
+            elif was_up or self.state == "connected":
+                self.drops += 1; self._log("dropped: " + (self.error or "link closed")[:90])
             if self.want: self.state = "searching"
             if self.kick: continue
             self.wake.clear()
@@ -252,6 +262,7 @@ class HeadLink:
             else: dev = await BleakScanner.find_device_by_name(self.name, timeout=6.0)
         if dev is None:
             who = self.picked_name or self.name
+            if self.tries in (1, 4) or self.tries % 10 == 0: self._log("not found")
             self.error = (f"Can't find {who}{' (' + self.address + ')' if self.address else ''} (try {self.tries}). "
                           f"Is the head powered (the arm's 12 V on)? Press Scan to see what's nearby. "
                           f"If something else holds it, it may not show up: close other Arm Doctor or Follow tabs and phone apps.")
@@ -282,6 +293,7 @@ class HeadLink:
                                  winrt={"use_cached_services": False})          # Windows: don't trust an old cached service list
         except TypeError:
             client = BleakClient(dev, disconnected_callback=on_gone, timeout=CONNECT_TIMEOUT)
+        up = False
         try:
             async with self.radio:
                 await asyncio.wait_for(client.connect(), CONNECT_TIMEOUT + 5)
@@ -289,7 +301,7 @@ class HeadLink:
                 await client.start_notify(NUS_TX, hear)
             except Exception as e:
                 raise RuntimeError("connected, but this device has no BunnyHead serial service. Is it the right device? (" + _short(e) + ")")
-            self.state = "connected"; self.error = ""; self.tries = 0
+            self.state = "connected"; self.error = ""; self.tries = 0; up = True
             self.connected_at = self.last_heard = time.time()
             if not self.picked_name: self.picked_name = getattr(dev, "name", None) or self.name
             self.cmds.clear(); self.camera = None
@@ -311,8 +323,16 @@ class HeadLink:
                 except asyncio.TimeoutError: pass
             if gone.is_set() and not self.kick and not self.error: self.error = "The link dropped. Connecting again."
         finally:
-            try: await client.disconnect()
+            try: await asyncio.wait_for(client.disconnect(), 5)     # Windows: let go of the old link before the next try
             except Exception: pass
+            client = None
+            if up:
+                self.state = "searching" if self.want else "off"
+                await asyncio.sleep(1.0)                            # give Windows a moment to close the old link fully
+        return up
+
+    def _log(self, what):
+        self.history.append((time.strftime("%H:%M:%S"), what))
 
     async def _write(self, c, line):
         b = (line + "\n").encode()
