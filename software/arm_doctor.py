@@ -756,9 +756,11 @@ def cleanup():
     except Exception: pass
 
 
-def shutdown():
-    cleanup()
-    os._exit(0)
+def shutdown(code=0):
+    """Let go of everything, then end the process for sure: a stuck Bluetooth or serial close can't keep it alive
+    in the background (that left a hidden Arm Doctor holding the port, with no window to close)."""
+    t = threading.Thread(target=cleanup, daemon=True); t.start(); t.join(4)
+    os._exit(code)
 
 
 def act_quit(q):
@@ -1833,28 +1835,93 @@ setInterval(async()=>{if($("#posesMode").style.display!="block")return;try{const
 </script></body></html>"""
 
 
-def _other_copy():
-    """An Arm Doctor that's already running on this laptop answers on our port."""
+def _local(path, body=b"{}", timeout=1.5):
+    """POST to an Arm Doctor on this laptop. No proxy: Windows' system proxy would get 127.0.0.1 otherwise."""
     import urllib.request
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return op.open(urllib.request.Request(f"http://{HOST}:{PORT_HTTP}{path}", data=body, method="POST"), timeout=timeout)
+
+
+def _port_in_use():
+    """Is anything listening on Arm Doctor's port? A plain connect: refused means free."""
+    import socket
+    sk = socket.socket(socket.AF_INET, socket.SOCK_STREAM); sk.settimeout(0.7)
     try:
-        r = urllib.request.urlopen(urllib.request.Request(f"http://{HOST}:{PORT_HTTP}/api/hello", data=b"{}", method="POST"), timeout=1.5)
-        return json.loads(r.read() or b"{}")
-    except Exception as e:
-        return {"app": "?"} if "refused" not in str(e).lower() and "10061" not in str(e) else None
+        sk.connect((HOST, PORT_HTTP)); return True
+    except OSError:
+        return False
+    finally:
+        sk.close()
+
+
+def _other_copy():
+    """Something on our port: an Arm Doctor answers hello with its pid; anything else gives {"app": "?"}. Free: None."""
+    if not _port_in_use(): return None
+    try: return json.loads(_local("/api/hello").read() or b"{}")
+    except Exception: return {"app": "?"}
+
+
+def _quiet(cmd, timeout=15):
+    import subprocess
+    flags = {"creationflags": 0x08000000} if os.name == "nt" else {}     # CREATE_NO_WINDOW
+    try: return subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, **flags).stdout or ""
+    except Exception: return ""
+
+
+def _port_owner():
+    """Process id listening on our port, or None."""
+    if os.name == "nt":
+        for line in _quiet(["netstat", "-ano", "-p", "TCP"]).splitlines():
+            w = line.split()
+            if len(w) >= 5 and w[1].endswith(f":{PORT_HTTP}") and w[3].upper() == "LISTENING" and w[4].isdigit(): return int(w[4])
+        return None
+    out = _quiet(["lsof", "-t", f"-iTCP:{PORT_HTTP}", "-sTCP:LISTEN"]).split()
+    return int(out[0]) if out and out[0].isdigit() else None
+
+
+def _proc_cmdline(pid):
+    if os.name == "nt":
+        return _quiet(["powershell", "-NoProfile", "-Command",
+                       f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"]).strip()
+    return _quiet(["ps", "-o", "args=", "-p", str(int(pid))]).strip()
+
+
+def _proc_kill(pid):
+    if os.name == "nt": _quiet(["taskkill", "/PID", str(int(pid)), "/F", "/T"])
+    else:
+        import signal
+        try: os.kill(int(pid), signal.SIGKILL)
+        except Exception: pass
+
+
+def _wait_free(seconds):
+    for _ in range(int(seconds / 0.25)):
+        if not _port_in_use(): return True
+        time.sleep(0.25)
+    return not _port_in_use()
 
 
 def _take_over():
-    """Close an older Arm Doctor that is still running (a hidden window, an old console), so it lets go of the arm and the head."""
-    import urllib.request
+    """Close an older Arm Doctor that is still running (a hidden window, an old console), so it lets go of the arm and
+    the head. If it won't close, end it, but only if it really is Arm Doctor (its command line says arm_doctor.py).
+    Returns None when the port is free, else why it isn't."""
     other = _other_copy()
-    if not other: return True
-    print("An older Arm Doctor is still running. Closing it so it lets go of the arm and the head…")
-    try: urllib.request.urlopen(urllib.request.Request(f"http://{HOST}:{PORT_HTTP}/api/quit", data=b"{}", method="POST"), timeout=3)
-    except Exception: pass
-    for _ in range(40):
-        time.sleep(0.25)
-        if not _other_copy(): return True
-    return False
+    if not other: return None
+    if other.get("app") == "arm-doctor":
+        print("An older Arm Doctor is still running. Closing it so it lets go of the arm and the head…")
+        try: _local("/api/quit", timeout=3)
+        except Exception: pass
+        if _wait_free(6): return None
+    else:
+        print(f"Something is using Arm Doctor's port ({PORT_HTTP}) and doesn't answer. Checking what it is…")
+    pid = other.get("pid") if isinstance(other.get("pid"), int) else _port_owner()
+    if not pid: return None if _wait_free(2) else "something on this laptop holds the port, and Windows won't say what"
+    cmd = _proc_cmdline(pid)
+    if "arm_doctor" not in cmd.lower():
+        return f"another program (process {pid}: {cmd[:80] or 'unknown'}) is using port {PORT_HTTP}"
+    print(f"It didn't close by itself: ending it (process {pid}).")
+    _proc_kill(pid)
+    return None if _wait_free(6) else f"the old Arm Doctor (process {pid}) didn't end"
 
 
 def _on_close_signals():
@@ -1876,11 +1943,16 @@ def _on_close_signals():
         except Exception: pass
 
 
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"   # on Windows that flag lets a second copy take the same port: never share it
+    daemon_threads = True
+
+
 def main():
-    if not _take_over():
-        sys.exit(f"Another program is using port {PORT_HTTP} and won't close. Close the other Arm Doctor window, "
-                 "or end python.exe in Task Manager, then start Arm Doctor again.")
-    try: srv = ThreadingHTTPServer((HOST, PORT_HTTP), H)
+    why = _take_over()
+    if why:
+        sys.exit(f"Can't start: {why}. Restart the laptop if it keeps happening, and tell me what this said.")
+    try: srv = Server((HOST, PORT_HTTP), H)
     except OSError as e: sys.exit(f"Can't start on port {PORT_HTTP}: {e}. Close the other Arm Doctor, then try again.")
     url = f"http://{HOST}:{PORT_HTTP}/"
     _on_close_signals()

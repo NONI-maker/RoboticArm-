@@ -197,7 +197,7 @@ def write_outputs(base, name, res, rig):
 def api(url, name, body=None, timeout=1.0):
     req = urllib.request.Request(url + name, data=json.dumps(body or {}).encode(), method="POST",
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as r:   # no system proxy for 127.0.0.1
         return json.loads(r.read() or b"{}")
 
 
